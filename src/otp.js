@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_TEMPLATE, getDataDir, getDbOtpState, persistDbOtpState } from './store.js';
+import {
+  DEFAULT_TEMPLATE,
+  LEGACY_DEFAULT_TEMPLATE,
+  getDataDir,
+  getDbOtpState,
+  persistDbOtpState,
+} from './store.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const LAST_USED_IN_FLIGHT_TTL_MS = 60 * 1000;
@@ -59,44 +65,60 @@ export function getDefaultOtpTtlSeconds() {
   return Math.min(Math.max(Math.round(ttl), 30), 1800);
 }
 
-// 4 clean, professional Baileys message variants (preserving bold OTP and appName)
-const BAILEYS_MESSAGE_VARIANTS = [
+export function normalizeOtpLang(rawLang) {
+  const value = String(rawLang || '').trim().toLowerCase();
+  if (value === 'am' || value.startsWith('am-') || value.startsWith('am_')) {
+    return 'am';
+  }
+  return 'en';
+}
+
+// 3 clean, professional anti-ban phrasing variants per language (preserving unspaced bold OTP)
+const BAILEYS_VARIANTS_EN = [
   [
-    '*{{appName}}* — Verification Code',
+    '*{{appName}} Verification*',
     '',
-    'Your one-time password (OTP) is:',
+    'Your verification code is: {{otp}}',
     '',
-    '{{otp}}',
-    '',
-    'Valid for *{{expiry}} minutes*.',
-    'Do not share this code with anyone.',
+    'Valid for {{expiry}} minutes. Never share this code with anyone.',
   ].join('\n'),
   [
-    '*{{appName}}* Security Check',
+    '*{{appName}} Security Code*',
     '',
-    'Here is your verification code:',
+    'Use this one-time code to continue: {{otp}}',
     '',
-    '{{otp}}',
-    '',
-    'This code expires in *{{expiry}} minutes*. Please keep it private.',
+    'Expires in {{expiry}} minutes. Keep this code private.',
   ].join('\n'),
   [
-    'Verification for *{{appName}}*',
+    '*{{appName}} One-Time Password*',
     '',
-    'Use this one-time code to continue:',
+    'Enter this code to verify your account: {{otp}}',
     '',
-    '{{otp}}',
+    'Valid for {{expiry}} minutes. If you did not request this, ignore this message.',
+  ].join('\n'),
+];
+
+const BAILEYS_VARIANTS_AM = [
+  [
+    '*የ{{appName}} የማረጋገጫ ኮድ*',
     '',
-    'Expires in *{{expiry}} minutes*. For your security, never share this code.',
+    'የማረጋገጫ ኮድዎ፡ {{otp}}',
+    '',
+    'ኮዱ ለ{{expiry}} ደቂቃ ብቻ ያገለግላል። ይህን ኮድ ለማንም አያጋሩ።',
   ].join('\n'),
   [
-    '*{{appName}}* One-Time Code',
+    '*የ{{appName}} ደህንነት ኮድ*',
     '',
-    'Enter the following code to verify your phone number:',
+    'ለመቀጠል ይህን የአንድ ጊዜ ኮድ ይጠቀሙ፡ {{otp}}',
     '',
-    '{{otp}}',
+    'ለ{{expiry}} ደቂቃ ያገለግላል። ኮድዎን በሚስጥር ይያዙ።',
+  ].join('\n'),
+  [
+    '*የ{{appName}} የአንድ ጊዜ ኮድ*',
     '',
-    'Valid for *{{expiry}} minutes*. If you did not request this, safely ignore it.',
+    'መለያዎን ለማረጋገጥ ይህን ኮድ ያስገቡ፡ {{otp}}',
+    '',
+    'ለ{{expiry}} ደቂቃ ብቻ የሚሰራ ነው። ይህን ካልጠየቁ መልዕክቱን ችላ ይበሉት።',
   ].join('\n'),
 ];
 
@@ -230,23 +252,30 @@ export function renderOtpMessage({
   appName,
   otp,
   ttlSeconds = 300,
-  otpStyle = 'spaced_grouped',
+  otpStyle = 'compact',
   boldOtp = true,
   spintaxEnabled = false,
+  lang = 'en',
 }) {
+  const effectiveLang = normalizeOtpLang(lang);
   const rawTemplate = (template || DEFAULT_TEMPLATE).trim();
-  const isDefaultTemplate = rawTemplate === DEFAULT_TEMPLATE.trim();
-  let body = rawTemplate;
-
-  // Always preserve exact bold OTP code when rotating Baileys variants
-  const effectiveBold = isDefaultTemplate && spintaxEnabled ? true : boldOtp;
-  const formattedOtp = formatOtpValue(otp, otpStyle, effectiveBold);
+  const isDefaultTemplate =
+    !template ||
+    rawTemplate === DEFAULT_TEMPLATE.trim() ||
+    rawTemplate === LEGACY_DEFAULT_TEMPLATE.trim();
   const expiryMinutes = Math.max(1, Math.round(ttlSeconds / 60));
 
-  if (spintaxEnabled) {
-    if (isDefaultTemplate) {
-      body = pickRandom(BAILEYS_MESSAGE_VARIANTS);
-    } else {
+  let body = rawTemplate;
+  let formattedOtp;
+
+  if (isDefaultTemplate) {
+    // Always use unspaced bold *{code}* for default bilingual templates (even for legacy DB records)
+    formattedOtp = formatOtpValue(otp, 'compact', true);
+    const variants = effectiveLang === 'am' ? BAILEYS_VARIANTS_AM : BAILEYS_VARIANTS_EN;
+    body = spintaxEnabled ? pickRandom(variants) : variants[0];
+  } else {
+    formattedOtp = formatOtpValue(otp, otpStyle, boldOtp);
+    if (spintaxEnabled) {
       body = applyInlineSpintax(body);
       if (body.includes('Your one-time password (OTP) is:')) {
         body = body.replace('Your one-time password (OTP) is:', pickRandom(INTRO_VARIATIONS));

@@ -45,6 +45,7 @@ import {
 } from './store.js';
 import {
   normalizePhone,
+  normalizeOtpLang,
   generateOtp,
   renderOtpMessage,
   saveOtp,
@@ -121,7 +122,7 @@ async function handleSendOtpForApp(
   targetApp,
   rawPhone,
   res,
-  { isAdminTest = false, idempotencyKey = '' } = {}
+  { isAdminTest = false, idempotencyKey = '', lang = 'en' } = {}
 ) {
   const phone = normalizePhone(rawPhone);
   if (phone.length < 10 || phone.length > 15) {
@@ -174,6 +175,7 @@ async function handleSendOtpForApp(
     otpStyle: targetApp.otpStyle,
     boldOtp: targetApp.boldOtp,
     spintaxEnabled: settings.spintaxEnabled,
+    lang: normalizeOtpLang(lang),
   });
 
   try {
@@ -483,6 +485,7 @@ export function createApp() {
     (req, res) => {
       void handleSendOtpForApp(req.targetApp, req.body?.phone, res, {
         idempotencyKey: extractIdempotencyKey(req),
+        lang: req.body?.lang,
       });
     }
   );
@@ -505,6 +508,7 @@ export function createApp() {
     (req, res) => {
       void handleSendOtpForApp(req.targetApp, req.body?.phone, res, {
         idempotencyKey: extractIdempotencyKey(req),
+        lang: req.body?.lang,
       });
     }
   );
@@ -722,6 +726,7 @@ export function createApp() {
     void handleSendOtpForApp(targetApp, req.body?.phone, res, {
       isAdminTest: true,
       idempotencyKey: extractIdempotencyKey(req),
+      lang: req.body?.lang,
     });
   });
 

@@ -31,7 +31,7 @@ export function getAuthRootDir() {
   return path.join(getDataDir(), 'auth_info');
 }
 
-export const DEFAULT_TEMPLATE = [
+export const LEGACY_DEFAULT_TEMPLATE = [
   '*{{appName}}* — Verification Code',
   '',
   'Your one-time password (OTP) is:',
@@ -40,6 +40,14 @@ export const DEFAULT_TEMPLATE = [
   '',
   'Valid for *{{expiry}} minutes*.',
   'Do not share this code with anyone.',
+].join('\n');
+
+export const DEFAULT_TEMPLATE = [
+  '*{{appName}} Verification*',
+  '',
+  'Your verification code is: {{otp}}',
+  '',
+  'Valid for {{expiry}} minutes. Never share this code with anyone.',
 ].join('\n');
 
 export function getDefaultSettings() {
@@ -736,7 +744,7 @@ function normalizeAppConfig(input = {}, fallback = {}) {
   const allowedStyles = ['spaced_grouped', 'spaced', 'compact'];
   const otpStyle = allowedStyles.includes(input.otpStyle)
     ? input.otpStyle
-    : fallback.otpStyle || 'spaced_grouped';
+    : fallback.otpStyle || 'compact';
   const boldOtp = typeof input.boldOtp === 'boolean'
     ? input.boldOtp
     : fallback.boldOtp ?? true;

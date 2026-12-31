@@ -18,6 +18,7 @@ const {
   getSenderById,
   listLogs,
   getDbPath,
+  LEGACY_DEFAULT_TEMPLATE,
 } = await import('../src/store.js');
 const {
   resetOtpStateForTests,
@@ -528,7 +529,7 @@ test('maskPhone, sanitizeForLog, logs, and responses never leak secrets, OTPs, o
   assert.equal(res.json.message.includes('251911223344'), false);
   assert.equal(res.json.message.includes('+251****344'), true);
 
-  // Confirm rendered Baileys variant preserves app name and bold code
+  // Confirm rendered Baileys variant preserves app name and unspaced bold code
   const rendered = renderOtpMessage({
     appName: 'EthBids',
     otp: '123456',
@@ -536,13 +537,96 @@ test('maskPhone, sanitizeForLog, logs, and responses never leak secrets, OTPs, o
     boldOtp: true,
     spintaxEnabled: true,
   });
-  assert.equal(rendered.includes('*EthBids*'), true);
-  assert.equal(rendered.includes('*1 2 3  4 5 6*'), true);
-  assert.equal(sentText.includes('*EthBids*'), true);
+  assert.equal(rendered.includes('EthBids'), true);
+  assert.equal(rendered.includes('*123456*'), true);
+  assert.equal(sentText.includes('EthBids'), true);
+  assert.match(sentText, /\*\d{6}\*/);
 
   const logsStr = JSON.stringify(listLogs(20));
   assert.equal(logsStr.includes(apiKey), false);
   assert.equal(logsStr.includes('251911223344'), false);
+});
+
+test('send-otp renders bilingual EN and AM templates with unspaced bold code even for legacy app config', async () => {
+  const sentMessages = [];
+  registerMockSenderForTests({
+    id: 'sender_lang',
+    label: 'Lang SIM',
+    phone: '+251911223344',
+    sock: {
+      onWhatsApp: async () => [{ exists: true }],
+      sendMessage: async (_jid, msg) => {
+        sentMessages.push(msg.text);
+        return { key: { id: `msg-lang-${sentMessages.length}` } };
+      },
+    },
+  });
+
+  // Simulate legacy DB app saved with old spaced_grouped style and legacy default template
+  const renderedLegacyEn = renderOtpMessage({
+    template: LEGACY_DEFAULT_TEMPLATE,
+    appName: 'EthBids',
+    otp: '842877',
+    ttlSeconds: 300,
+    otpStyle: 'spaced_grouped',
+    boldOtp: true,
+    spintaxEnabled: true,
+    lang: 'en',
+  });
+  assert.equal(renderedLegacyEn.includes('*842877*'), true);
+  assert.equal(renderedLegacyEn.includes('8 4 2'), false);
+  assert.equal(renderedLegacyEn.includes('EthBids'), true);
+
+  const renderedLegacyAm = renderOtpMessage({
+    template: LEGACY_DEFAULT_TEMPLATE,
+    appName: 'EthBids',
+    otp: '842877',
+    ttlSeconds: 300,
+    otpStyle: 'spaced_grouped',
+    boldOtp: true,
+    spintaxEnabled: true,
+    lang: 'am',
+  });
+  assert.equal(renderedLegacyAm.includes('*842877*'), true);
+  assert.equal(renderedLegacyAm.includes('8 4 2'), false);
+  assert.equal(renderedLegacyAm.includes('የEthBids'), true);
+  assert.equal(renderedLegacyAm.includes('ደቂቃ'), true);
+
+  // HTTP default (omitted lang) -> English with unspaced bold 6-digit code
+  const enRes = await postJson(
+    '/api/v1/apps/ethbids/send-otp',
+    { phone: '251911223344' },
+    { 'x-api-key': apiKey }
+  );
+  assert.equal(enRes.status, 200);
+  const enText = sentMessages.at(-1);
+  assert.equal(enText.includes('EthBids'), true);
+  assert.equal(enText.includes('የEthBids'), false);
+  assert.match(enText, /\*\d{6}\*/);
+
+  // HTTP explicit lang: 'am' -> Amharic with unspaced bold 6-digit code
+  const amRes = await postJson(
+    '/api/v1/apps/ethbids/send-otp',
+    { phone: '251922334455', lang: 'am' },
+    { 'x-api-key': apiKey }
+  );
+  assert.equal(amRes.status, 200);
+  const amText = sentMessages.at(-1);
+  assert.equal(amText.includes('የEthBids'), true);
+  assert.equal(amText.includes('ደቂቃ'), true);
+  assert.match(amText, /\*\d{6}\*/);
+
+  // HTTP explicit lang: 'en' -> English with unspaced bold 6-digit code
+  const explicitEnRes = await postJson(
+    '/api/v1/apps/ethbids/send-otp',
+    { phone: '251933445566', lang: 'en' },
+    { 'x-api-key': apiKey }
+  );
+  assert.equal(explicitEnRes.status, 200);
+  const explicitEnText = sentMessages.at(-1);
+  assert.equal(explicitEnText.includes('EthBids'), true);
+  assert.equal(explicitEnText.includes('የEthBids'), false);
+  assert.match(explicitEnText, /\*\d{6}\*/);
 });
 
 test('atomic auth state persists creds and recovers cleanly from .bak when primary creds.json is corrupted', async () => {
