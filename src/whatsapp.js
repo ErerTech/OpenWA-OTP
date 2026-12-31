@@ -1,15 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
+import { useAtomicFileAuthState } from './atomic-auth-state.js';
+import { maskPhone, sanitizeForLog } from './redact.js';
 import {
   migrateLegacySingleSenderIfNeeded,
+  getAuthRootDir,
   listRawSenders,
   getSenderById,
   createSenderRecord,
@@ -23,23 +24,50 @@ import {
   addLog,
 } from './store.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
-const AUTH_ROOT_DIR = path.join(ROOT_DIR, 'auth_info');
+let testOverrides = {
+  provider: null,
+  fetchImpl: null,
+  metaConfig: null,
+  alertWebhookUrl: null,
+  presenceMinMs: null,
+  presenceMaxMs: null,
+};
 
-const DEV_MODE = process.env.DEV_MODE === 'true';
-const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || 'v21.0';
-const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
-const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
-const WHATSAPP_TEMPLATE_NAME = process.env.WHATSAPP_TEMPLATE_NAME || 'otp_verification';
-const WHATSAPP_TEMPLATE_LANG = process.env.WHATSAPP_TEMPLATE_LANG || 'en_US';
+export function getProvider() {
+  if (testOverrides.provider) return testOverrides.provider;
+  if (process.env.DEV_MODE === 'true') return 'dev';
+  const raw = String(process.env.WHATSAPP_PROVIDER || 'baileys').toLowerCase().trim();
+  if (raw === 'meta') return 'meta';
+  if (raw === 'hybrid') return 'hybrid';
+  return 'baileys';
+}
 
-export const PROVIDER = DEV_MODE
-  ? 'dev'
-  : process.env.WHATSAPP_PROVIDER === 'meta'
-    ? 'meta'
-    : 'baileys';
+export const PROVIDER = getProvider();
+
+function getMetaConfig() {
+  if (testOverrides.metaConfig) return testOverrides.metaConfig;
+  return {
+    apiVersion: process.env.WHATSAPP_API_VERSION || 'v21.0',
+    phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || '',
+    accessToken: process.env.WHATSAPP_ACCESS_TOKEN || '',
+    templateName: process.env.WHATSAPP_TEMPLATE_NAME || 'otp_verification',
+    templateLang: process.env.WHATSAPP_TEMPLATE_LANG || 'en_US',
+  };
+}
+
+export function isMetaConfigured() {
+  const cfg = getMetaConfig();
+  return Boolean(cfg.phoneNumberId && cfg.accessToken);
+}
+
+function getAlertWebhookUrl() {
+  if (testOverrides.alertWebhookUrl !== null) return testOverrides.alertWebhookUrl;
+  return (process.env.ALERT_WEBHOOK_URL || '').trim();
+}
+
+function getFetch() {
+  return testOverrides.fetchImpl || globalThis.fetch;
+}
 
 // Runtime map: senderId -> { sock, ready, status, pairingCode, pairingPhone, pairingRequestedAt, gen, reconnectTimer, retries }
 const runtimes = new Map();
@@ -47,22 +75,27 @@ const runtimes = new Map();
 // Sequential FIFO send queue for Baileys anti-ban jitter
 let sendQueueChain = Promise.resolve();
 let lastSendFinishedAt = 0;
+let queueDepth = 0;
 
 function sleep(ms) {
+  if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function randomBetween(min, max) {
-  if (max <= min) return min;
-  return crypto.randomInt(min, max + 1);
+  const safeMin = Math.max(0, Math.round(min));
+  const safeMax = Math.max(safeMin, Math.round(max));
+  if (safeMax <= safeMin) return safeMin;
+  return crypto.randomInt(safeMin, safeMax + 1);
 }
 
 function senderAuthDir(senderId) {
-  return path.join(AUTH_ROOT_DIR, senderId);
+  return path.join(getAuthRootDir(), senderId);
 }
 
 function hasSavedSession(senderId) {
-  return fs.existsSync(path.join(senderAuthDir(senderId), 'creds.json'));
+  const dir = senderAuthDir(senderId);
+  return fs.existsSync(path.join(dir, 'creds.json')) || fs.existsSync(path.join(dir, 'creds.json.bak'));
 }
 
 function clearSenderAuthDir(senderId) {
@@ -76,9 +109,6 @@ function formatJidPhone(jid) {
   if (!jid) return null;
   const digits = String(jid).split('@')[0].split(':')[0].replace(/\D/g, '');
   if (!digits) return null;
-  if (digits.length === 12 && digits.startsWith('91')) {
-    return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
-  }
   return `+${digits}`;
 }
 
@@ -112,7 +142,7 @@ function stopRuntimeSocket(senderId) {
   rt.ready = false;
   if (rt.sock) {
     try {
-      rt.sock.ev.removeAllListeners();
+      rt.sock.ev?.removeAllListeners?.();
       rt.sock.end?.(undefined);
     } catch {
       // ignore close errors
@@ -123,10 +153,43 @@ function stopRuntimeSocket(senderId) {
 
 function isBanOrLogoutError(code, errMsg = '') {
   const lower = String(errMsg).toLowerCase();
-  if (code === DisconnectReason.loggedOut || code === 401 || code === 403) return true;
+  if (code === DisconnectReason?.loggedOut || code === 401 || code === 403) return true;
   if (lower.includes('banned') || lower.includes('forbidden') || lower.includes('blocked')) return true;
-  if (lower.includes('logged out') || lower.includes('device_removed')) return true;
+  if (lower.includes('logged out') || lower.includes('loggedout') || lower.includes('device_removed')) return true;
   return false;
+}
+
+async function fireAlertWebhook(payload) {
+  const webhookUrl = getAlertWebhookUrl();
+  if (!webhookUrl) return;
+  const fetchFn = getFetch();
+  if (typeof fetchFn !== 'function') return;
+
+  const safePayload = {
+    service: 'openwa-otp',
+    timestamp: new Date().toISOString(),
+    event: sanitizeForLog(payload.event || 'sender_alert'),
+    senderId: sanitizeForLog(payload.senderId || ''),
+    senderLabel: sanitizeForLog(payload.senderLabel || ''),
+    status: sanitizeForLog(payload.status || ''),
+    reason: sanitizeForLog(payload.reason || ''),
+    consecutiveFailures: Number(payload.consecutiveFailures || 0),
+  };
+
+  try {
+    await fetchFn(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(safePayload),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (err) {
+    console.warn(`[ALERT_WEBHOOK] Failed to deliver alert: ${sanitizeForLog(err)}`);
+  }
+}
+
+function usesBaileys(provider = getProvider()) {
+  return provider === 'baileys' || provider === 'hybrid';
 }
 
 async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
@@ -148,7 +211,7 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
     updateSenderRecord(senderId, { status: 'connecting', lastError: null });
   }
 
-  const { state: authState, saveCreds } = await useMultiFileAuthState(dir);
+  const { state: authState, saveCreds } = await useAtomicFileAuthState(dir);
   const { version } = await fetchLatestBaileysVersion();
 
   if (gen !== rt.gen) return null;
@@ -192,46 +255,53 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
         jid: nextSock.user?.id || null,
         status: current?.paused ? 'paused' : 'active',
         cooldownUntil: null,
+        consecutiveFailures: 0,
         lastError: null,
       });
-      console.log(`Sender connected [${senderId}]: ${current?.label || senderId}`);
+      console.log(`Sender connected [${senderId}]: ${sanitizeForLog(current?.label || senderId)}`);
     } else if (connection === 'close') {
       rt.ready = false;
       const code = lastDisconnect?.error?.output?.statusCode;
-      const reasonMsg = lastDisconnect?.error?.message || `Disconnected (code ${code})`;
+      const reasonMsg = sanitizeForLog(lastDisconnect?.error?.message || `Disconnected (code ${code})`);
       const bannedOrLoggedOut = isBanOrLogoutError(code, reasonMsg);
 
       if (bannedOrLoggedOut) {
-        const nextStatus = code === 403 || reasonMsg.toLowerCase().includes('ban') ? 'banned' : 'disconnected';
+        const isBan = code === 403 || reasonMsg.toLowerCase().includes('ban');
+        const nextStatus = isBan ? 'banned' : 'unhealthy';
         rt.status = nextStatus;
         rt.pairingCode = null;
         rt.pairingPhone = null;
-        if (nextStatus === 'banned') {
+        const senderLabel = getSenderById(senderId)?.label || senderId;
+
+        if (isBan) {
           updateSenderRecord(senderId, {
             status: 'banned',
             lastError: `WhatsApp restricted/banned this session (${code || '403'}).`,
           });
-          addLog({
-            appName: 'Sender Pool',
-            senderLabel: getSenderById(senderId)?.label || senderId,
-            event: 'sender_banned',
-            status: 'err',
-            detail: `Auto-removed from rotation (${code || '403'})`,
-          });
         } else {
           clearSenderAuthDir(senderId);
           updateSenderRecord(senderId, {
-            status: 'disconnected',
-            lastError: 'Session logged out. Re-pair with a new code.',
-          });
-          addLog({
-            appName: 'Sender Pool',
-            senderLabel: getSenderById(senderId)?.label || senderId,
-            event: 'disconnected',
-            status: 'warn',
-            detail: 'WhatsApp session logged out',
+            status: 'unhealthy',
+            lastError: 'Session logged out or unauthorized. Re-pair with a new code.',
           });
         }
+
+        addLog({
+          appName: 'Sender Pool',
+          senderLabel,
+          event: 'sender_circuit_open',
+          status: 'err',
+          detail: isBan
+            ? `Auto-removed from rotation (${code || '403'})`
+            : `Logged out/unauthorized (${code || '401'}) — re-pair required`,
+        });
+        void fireAlertWebhook({
+          event: 'sender_circuit_open',
+          senderId,
+          senderLabel,
+          status: nextStatus,
+          reason: reasonMsg,
+        });
         return;
       }
 
@@ -253,7 +323,7 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
               rt.status = 'disconnected';
               updateSenderRecord(senderId, {
                 status: 'disconnected',
-                lastError: err?.message || 'Reconnect failed',
+                lastError: sanitizeForLog(err?.message || 'Reconnect failed'),
               });
             });
           }
@@ -269,7 +339,7 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
 }
 
 export async function initWhatsApp() {
-  if (PROVIDER !== 'baileys') return;
+  if (!usesBaileys()) return;
   migrateLegacySingleSenderIfNeeded();
 
   const senders = listRawSenders();
@@ -279,7 +349,7 @@ export async function initWhatsApp() {
       createBaileysSocketForSender(sender.id).catch((err) => {
         updateSenderRecord(sender.id, {
           status: 'disconnected',
-          lastError: err?.message || 'Failed to restore session.',
+          lastError: sanitizeForLog(err?.message || 'Failed to restore session.'),
         });
       });
     } else if (sender.status === 'active' || sender.status === 'connecting') {
@@ -289,7 +359,10 @@ export async function initWhatsApp() {
 }
 
 export function getSenderPoolSnapshot() {
+  const provider = getProvider();
   const settings = getSettings();
+  const metaConfigured = isMetaConfigured();
+
   const senders = listRawSenders().map((s) => {
     const rt = runtimes.get(s.id);
     const clean = sanitizeSender(s);
@@ -299,13 +372,20 @@ export function getSenderPoolSnapshot() {
     } else if (clean.status === 'active' && !rt?.ready) {
       effectiveStatus = rt?.status === 'connecting' ? 'connecting' : 'disconnected';
     }
+    const isReady = Boolean(
+      rt?.ready &&
+        !s.paused &&
+        s.status !== 'banned' &&
+        s.status !== 'unhealthy' &&
+        s.status !== 'cooldown'
+    );
     return {
       ...clean,
       status: effectiveStatus,
-      ready: Boolean(rt?.ready && !s.paused && s.status !== 'banned' && s.status !== 'cooldown'),
+      ready: isReady,
       hasSession: hasSavedSession(s.id),
       pairingCode: rt?.pairingCode || null,
-      pairingPhone: rt?.pairingPhone || null,
+      pairingPhone: rt?.pairingPhone ? maskPhone(rt.pairingPhone) : null,
       maxPerHour: settings.maxPerHour,
       dailyCap: settings.dailyCap,
     };
@@ -313,16 +393,28 @@ export function getSenderPoolSnapshot() {
 
   const activeCount = senders.filter((s) => s.status === 'active' && s.ready).length;
   const cooldownCount = senders.filter((s) => s.status === 'cooldown').length;
+  const unhealthyCount = senders.filter((s) => s.status === 'unhealthy').length;
   const bannedCount = senders.filter((s) => s.status === 'banned').length;
-  const ready = PROVIDER !== 'baileys' ? true : activeCount > 0;
+  const ready =
+    provider === 'dev'
+      ? true
+      : provider === 'meta'
+        ? metaConfigured
+        : provider === 'hybrid'
+          ? activeCount > 0 || metaConfigured
+          : activeCount > 0;
 
   return {
-    provider: PROVIDER,
+    provider,
     ready,
     activeCount,
+    connectedSenders: activeCount,
     cooldownCount,
+    unhealthyCount,
     bannedCount,
     totalCount: senders.length,
+    queueDepth,
+    metaConfigured,
     rotationMode: 'lru-round-robin',
     senders,
   };
@@ -339,14 +431,29 @@ export function getWhatsAppStatus() {
     activeCount: pool.activeCount,
     totalCount: pool.totalCount,
     cooldownCount: pool.cooldownCount,
+    unhealthyCount: pool.unhealthyCount,
     bannedCount: pool.bannedCount,
+    queueDepth: pool.queueDepth,
+    metaConfigured: pool.metaConfigured,
     rotationMode: pool.rotationMode,
   };
 }
 
+export function getReadinessStatus() {
+  const pool = getSenderPoolSnapshot();
+  return {
+    ok: pool.ready,
+    provider: pool.provider,
+    connectedSenders: pool.activeCount,
+    totalSenders: pool.totalCount,
+    queueDepth: pool.queueDepth,
+    metaConfigured: pool.metaConfigured,
+  };
+}
+
 export async function addAndPairSender({ label, phone: rawPhone }) {
-  if (PROVIDER !== 'baileys') {
-    const err = new Error('Pairing codes are only used when WHATSAPP_PROVIDER=baileys.');
+  if (!usesBaileys()) {
+    const err = new Error('Pairing codes are only used when WHATSAPP_PROVIDER is baileys or hybrid.');
     err.status = 400;
     throw err;
   }
@@ -356,7 +463,6 @@ export async function addAndPairSender({ label, phone: rawPhone }) {
     const result = await pairExistingSender(sender.id, rawPhone);
     return result;
   } catch (err) {
-    // Clean up failed empty sender creation
     stopRuntimeSocket(sender.id);
     clearSenderAuthDir(sender.id);
     deleteSenderRecord(sender.id);
@@ -365,8 +471,8 @@ export async function addAndPairSender({ label, phone: rawPhone }) {
 }
 
 export async function pairExistingSender(senderId, rawPhone) {
-  if (PROVIDER !== 'baileys') {
-    const err = new Error('Pairing codes are only used when WHATSAPP_PROVIDER=baileys.');
+  if (!usesBaileys()) {
+    const err = new Error('Pairing codes are only used when WHATSAPP_PROVIDER is baileys or hybrid.');
     err.status = 400;
     throw err;
   }
@@ -381,7 +487,7 @@ export async function pairExistingSender(senderId, rawPhone) {
   const digits = String(rawPhone || '').replace(/\D/g, '');
   const phone = digits.length === 10 ? `91${digits}` : digits;
   if (phone.length < 10 || phone.length > 15) {
-    const err = new Error('Enter a valid sender number with country code (e.g. 919876543210).');
+    const err = new Error('Enter a valid sender number with country code (e.g. 251911223344).');
     err.status = 400;
     throw err;
   }
@@ -398,6 +504,7 @@ export async function pairExistingSender(senderId, rawPhone) {
     status: 'connecting',
     paused: false,
     cooldownUntil: null,
+    consecutiveFailures: 0,
     lastError: null,
   });
 
@@ -466,7 +573,7 @@ export async function pairExistingSender(senderId, rawPhone) {
   return {
     senderId,
     pairingCode: formatted,
-    phone: `+${phone}`,
+    phone: maskPhone(phone),
     pool: getSenderPoolSnapshot(),
   };
 }
@@ -479,11 +586,7 @@ export async function toggleSenderPause(senderId, paused) {
     throw err;
   }
   const rt = runtimes.get(senderId);
-  const nextStatus = paused
-    ? 'paused'
-    : rt?.ready
-      ? 'active'
-      : 'disconnected';
+  const nextStatus = paused ? 'paused' : rt?.ready ? 'active' : 'disconnected';
 
   updateSenderRecord(senderId, {
     paused: Boolean(paused),
@@ -554,9 +657,14 @@ function getOrderedHealthyCandidates() {
   for (const sender of raw) {
     const rt = runtimes.get(sender.id);
     if (sender.paused || sender.status === 'banned') continue;
-    if (sender.status === 'cooldown' && sender.cooldownUntil && Date.now() < Date.parse(sender.cooldownUntil)) {
+    if (
+      (sender.status === 'cooldown' || sender.status === 'unhealthy') &&
+      sender.cooldownUntil &&
+      Date.now() < Date.parse(sender.cooldownUntil)
+    ) {
       continue;
     }
+    if (sender.status === 'unhealthy' && !sender.cooldownUntil) continue;
     if (!rt?.ready || !rt.sock) continue;
 
     // Enforce warm-up caps before selecting
@@ -603,6 +711,7 @@ function getOrderedHealthyCandidates() {
 }
 
 function enqueueBaileysSend(taskFn) {
+  queueDepth += 1;
   const resultPromise = sendQueueChain.then(async () => {
     const settings = getSettings();
     const minDelay = settings.minDelayMs;
@@ -620,6 +729,7 @@ function enqueueBaileysSend(taskFn) {
       return await taskFn();
     } finally {
       lastSendFinishedAt = Date.now();
+      queueDepth = Math.max(0, queueDepth - 1);
     }
   });
 
@@ -628,16 +738,20 @@ function enqueueBaileysSend(taskFn) {
   return resultPromise;
 }
 
-async function sendViaMetaApi({ to, otp }) {
-  if (!WHATSAPP_PHONE_NUMBER_ID || !WHATSAPP_ACCESS_TOKEN) {
-    throw new Error('Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN in .env');
+async function sendViaMetaApi({ to, otp, label = 'Meta Cloud API', fallbackUsed = false }) {
+  const cfg = getMetaConfig();
+  if (!cfg.phoneNumberId || !cfg.accessToken) {
+    const err = new Error('Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
+    err.status = 503;
+    throw err;
   }
 
-  const url = `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
-  const response = await fetch(url, {
+  const url = `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`;
+  const fetchFn = getFetch();
+  const response = await fetchFn(url, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+      Authorization: `Bearer ${cfg.accessToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -645,39 +759,39 @@ async function sendViaMetaApi({ to, otp }) {
       to,
       type: 'template',
       template: {
-        name: WHATSAPP_TEMPLATE_NAME,
-        language: { code: WHATSAPP_TEMPLATE_LANG },
+        name: cfg.templateName,
+        language: { code: cfg.templateLang },
         components: [
           { type: 'body', parameters: [{ type: 'text', text: otp }] },
           { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: otp }] },
         ],
       },
     }),
+    signal: AbortSignal.timeout(10_000),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data?.error?.message || `Meta API error (${response.status})`);
+    const err = new Error(sanitizeForLog(data?.error?.message || `Meta API error (${response.status})`));
+    err.status = response.status >= 400 && response.status < 500 ? 502 : 503;
+    throw err;
   }
-  return { id: data?.messages?.[0]?.id ?? null, senderId: 'meta', senderLabel: 'Meta Cloud API' };
+  return {
+    id: data?.messages?.[0]?.id ?? null,
+    senderId: 'meta',
+    senderLabel: label,
+    provider: 'meta',
+    fallbackUsed,
+  };
 }
 
-export async function sendWhatsAppMessage({ to, text, otp }) {
-  if (PROVIDER === 'dev') {
-    console.log(`[DEV_MODE] Simulated WhatsApp send to +${to} (OTP hidden)`);
-    return { id: 'dev-mode', senderId: 'dev', senderLabel: 'DEV Simulator' };
-  }
-
-  // Official Meta Cloud API stays direct & fast (no artificial delay queue)
-  if (PROVIDER === 'meta') {
-    return sendViaMetaApi({ to, otp });
-  }
-
-  // Baileys: Sequential FIFO queue + jitter + LRU rotation + onWhatsApp check + typing sim + failover
+async function deliverViaBaileysPool({ to, text }) {
   return enqueueBaileysSend(async () => {
+    const settings = getSettings();
     const candidates = getOrderedHealthyCandidates();
     if (candidates.length === 0) {
       const err = new Error('No active WhatsApp sender available. Link a sender or wait for cooldown to reset.');
-      err.status = 502;
+      err.status = 503;
+      err.code = 'no_healthy_sender';
       throw err;
     }
 
@@ -687,22 +801,27 @@ export async function sendWhatsAppMessage({ to, text, otp }) {
     for (let i = 0; i < candidates.length; i += 1) {
       const { sender, sock } = candidates[i];
       try {
-        // 1. Verify recipient is on WhatsApp (never penalize sender if recipient isn't on WA)
+        // 1. Pre-send existence check (never penalize sender if recipient isn't on WhatsApp)
         if (typeof sock.onWhatsApp === 'function') {
           const check = await sock.onWhatsApp(jid);
           const match = Array.isArray(check) ? check[0] : null;
           if (!match?.exists) {
             const notOnWaErr = new Error('This phone number is not registered on WhatsApp.');
-            notOnWaErr.status = 400;
+            notOnWaErr.status = 404;
+            notOnWaErr.code = 'not_on_whatsapp';
             notOnWaErr.isRecipientError = true;
             throw notOnWaErr;
           }
         }
 
-        // 2. Typing & presence simulation (1.5s - 3.5s)
-        if (typeof sock.sendPresenceUpdate === 'function') {
+        // 2. Optional brief composing presence simulation
+        if (settings.composingPresence && typeof sock.sendPresenceUpdate === 'function') {
+          const pMin = testOverrides.presenceMinMs ?? Number(process.env.BAILEYS_PRESENCE_MIN_MS ?? 400);
+          const pMax = testOverrides.presenceMaxMs ?? Number(process.env.BAILEYS_PRESENCE_MAX_MS ?? 900);
           await sock.sendPresenceUpdate('composing', jid).catch(() => {});
-          await sleep(randomBetween(1500, 3500));
+          if (pMax > 0) {
+            await sleep(randomBetween(pMin, pMax));
+          }
           await sock.sendPresenceUpdate('paused', jid).catch(() => {});
         }
 
@@ -714,21 +833,70 @@ export async function sendWhatsAppMessage({ to, text, otp }) {
           id: sent?.key?.id ?? null,
           senderId: sender.id,
           senderLabel: sender.label,
+          provider: 'baileys',
+          fallbackUsed: false,
         };
       } catch (err) {
         if (err?.isRecipientError) {
           throw err;
         }
         lastError = err;
-        const code = err?.output?.statusCode;
-        const msg = err?.message || 'Failed to send message';
-        const banned = isBanOrLogoutError(code, msg);
+        const code = err?.output?.statusCode ?? err?.status;
+        const msg = sanitizeForLog(err?.message || 'Failed to send message');
+        const bannedOrLoggedOut = isBanOrLogoutError(code, msg);
 
-        if (banned) {
-          recordSenderSendFailure(sender.id, `Blocked/logged out (${code || '403'})`, { markStatus: 'banned' });
+        if (bannedOrLoggedOut) {
+          const isBan = code === 403 || msg.toLowerCase().includes('ban');
+          const nextStatus = isBan ? 'banned' : 'unhealthy';
+          const { consecutiveFailures } = recordSenderSendFailure(
+            sender.id,
+            isBan ? `Blocked/banned (${code || '403'})` : `Logged out/unauthorized (${code || '401'})`,
+            { markStatus: nextStatus }
+          );
           stopRuntimeSocket(sender.id);
+          addLog({
+            appName: 'Sender Pool',
+            senderLabel: sender.label,
+            event: 'sender_circuit_open',
+            status: 'err',
+            detail: `${isBan ? 'Banned' : 'Logged out'} (${code || 'auth'}) — circuit opened`,
+          });
+          await fireAlertWebhook({
+            event: 'sender_circuit_open',
+            senderId: sender.id,
+            senderLabel: sender.label,
+            status: nextStatus,
+            reason: msg,
+            consecutiveFailures,
+          });
         } else {
-          recordSenderSendFailure(sender.id, msg, { cooldownMinutes: 5 });
+          const threshold = settings.circuitBreakerThreshold || 3;
+          const currentFailures = Number(getSenderById(sender.id)?.consecutiveFailures || 0) + 1;
+          const tripped = currentFailures >= threshold;
+          const cooldownMins = tripped ? settings.cooldownMinutes : Math.min(5, settings.cooldownMinutes);
+
+          const { consecutiveFailures } = recordSenderSendFailure(sender.id, msg, {
+            markStatus: tripped ? 'unhealthy' : 'cooldown',
+            cooldownMinutes: cooldownMins,
+          });
+
+          if (tripped) {
+            addLog({
+              appName: 'Sender Pool',
+              senderLabel: sender.label,
+              event: 'sender_circuit_open',
+              status: 'err',
+              detail: `${consecutiveFailures} consecutive failures — cooldown ${cooldownMins}m`,
+            });
+            await fireAlertWebhook({
+              event: 'sender_circuit_open',
+              senderId: sender.id,
+              senderLabel: sender.label,
+              status: 'unhealthy',
+              reason: msg,
+              consecutiveFailures,
+            });
+          }
         }
 
         if (i < candidates.length - 1) {
@@ -737,14 +905,102 @@ export async function sendWhatsAppMessage({ to, text, otp }) {
             senderLabel: sender.label,
             event: 'sender_failover',
             status: 'warn',
-            detail: `${banned ? 'Restricted/banned' : 'Send error'} — failing over to next sender`,
+            detail: `${bannedOrLoggedOut ? 'Auth/ban error' : 'Send error'} — failing over to next sender`,
           });
         }
       }
     }
 
-    const finalErr = new Error(lastError?.message || 'All active WhatsApp senders failed to deliver.');
+    const finalErr = new Error(sanitizeForLog(lastError?.message || 'All active WhatsApp senders failed to deliver.'));
     finalErr.status = 502;
     throw finalErr;
   });
+}
+
+export async function sendWhatsAppMessage({ to, text, otp }) {
+  const provider = getProvider();
+
+  if (provider === 'dev') {
+    console.log(`[DEV_MODE] Simulated WhatsApp send to ${maskPhone(to)} (OTP hidden)`);
+    return { id: 'dev-mode', senderId: 'dev', senderLabel: 'DEV Simulator', provider: 'dev', fallbackUsed: false };
+  }
+
+  // Official Meta Cloud API stays direct & fast (no artificial delay queue)
+  if (provider === 'meta') {
+    return sendViaMetaApi({ to, otp });
+  }
+
+  // Hybrid: try healthy Baileys pool first; automatically fall back to Meta Cloud API if unavailable/capped
+  if (provider === 'hybrid') {
+    try {
+      return await deliverViaBaileysPool({ to, text });
+    } catch (err) {
+      if (err?.code === 'not_on_whatsapp' || err?.isRecipientError) {
+        throw err;
+      }
+      if (!isMetaConfigured()) {
+        throw err;
+      }
+      addLog({
+        appName: 'Sender Pool',
+        senderLabel: 'Hybrid Router',
+        event: 'hybrid_meta_failover',
+        status: 'warn',
+        phone: to,
+        detail: `Baileys unavailable (${sanitizeForLog(err?.code || err?.message)}) — failing over to Meta Cloud API`,
+      });
+      return sendViaMetaApi({
+        to,
+        otp,
+        label: 'Meta Cloud API (Failover)',
+        fallbackUsed: true,
+      });
+    }
+  }
+
+  // Pure Baileys pool
+  return deliverViaBaileysPool({ to, text });
+}
+
+// ---------- Deterministic Test Helpers ----------
+export function configureWhatsAppForTests(overrides = {}) {
+  testOverrides = { ...testOverrides, ...overrides };
+}
+
+export function registerMockSenderForTests({ id, label, phone = '+251911000001', sock, ready = true }) {
+  let sender = getSenderById(id);
+  if (!sender) {
+    sender = createSenderRecord({ id, label, phone });
+  }
+  updateSenderRecord(id, {
+    phone,
+    status: ready ? 'active' : 'disconnected',
+    paused: false,
+    cooldownUntil: null,
+    consecutiveFailures: 0,
+    lastError: null,
+  });
+  const rt = getOrCreateRuntime(id);
+  rt.sock = sock;
+  rt.ready = ready;
+  rt.status = ready ? 'active' : 'disconnected';
+  return sender;
+}
+
+export function resetWhatsAppForTests() {
+  for (const senderId of runtimes.keys()) {
+    stopRuntimeSocket(senderId);
+  }
+  runtimes.clear();
+  sendQueueChain = Promise.resolve();
+  lastSendFinishedAt = 0;
+  queueDepth = 0;
+  testOverrides = {
+    provider: null,
+    fetchImpl: null,
+    metaConfig: null,
+    alertWebhookUrl: null,
+    presenceMinMs: null,
+    presenceMaxMs: null,
+  };
 }

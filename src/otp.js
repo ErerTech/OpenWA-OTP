@@ -1,12 +1,101 @@
 import crypto from 'node:crypto';
-import { DEFAULT_TEMPLATE } from './store.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_TEMPLATE, getDataDir, getDbOtpState, persistDbOtpState } from './store.js';
 
-const DEFAULT_MAX_ATTEMPTS = Number(process.env.OTP_MAX_ATTEMPTS || 5);
+const HOUR_MS = 60 * 60 * 1000;
 
-// In-memory store keyed by `${appId}:${phone}` -> { hash, expiresAt, attempts }
-const otpStore = new Map();
-// Recipient cooldown keyed by normalized phone -> nextAllowedTimestamp
-const recipientCooldowns = new Map();
+let cachedPepper = null;
+let cachedPepperDir = null;
+
+function getOtpPepper() {
+  if (process.env.OTP_PEPPER && process.env.OTP_PEPPER.length >= 16) {
+    return process.env.OTP_PEPPER;
+  }
+  const dataDir = getDataDir();
+  if (cachedPepper && cachedPepperDir === dataDir) {
+    return cachedPepper;
+  }
+  const pepperPath = path.join(dataDir, '.otp-pepper');
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    if (fs.existsSync(pepperPath)) {
+      const saved = fs.readFileSync(pepperPath, 'utf8').trim();
+      if (saved.length >= 32) {
+        cachedPepper = saved;
+        cachedPepperDir = dataDir;
+        return cachedPepper;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('base64url');
+    fs.writeFileSync(pepperPath, generated, { encoding: 'utf8', mode: 0o600 });
+    cachedPepper = generated;
+    cachedPepperDir = dataDir;
+    return cachedPepper;
+  } catch {
+    if (!cachedPepper) {
+      cachedPepper = crypto.randomBytes(32).toString('base64url');
+      cachedPepperDir = dataDir;
+    }
+    return cachedPepper;
+  }
+}
+
+export function getMaxVerifyAttempts() {
+  return Math.max(
+    1,
+    Number(process.env.MAX_VERIFY_ATTEMPTS || process.env.OTP_MAX_ATTEMPTS || 5)
+  );
+}
+
+export function getDefaultOtpTtlSeconds() {
+  const ttl = Number(process.env.OTP_TTL_SECONDS || 300);
+  if (!Number.isFinite(ttl)) return 300;
+  return Math.min(Math.max(Math.round(ttl), 30), 1800);
+}
+
+// 4 clean, professional Baileys message variants (preserving bold OTP and appName)
+const BAILEYS_MESSAGE_VARIANTS = [
+  [
+    '*{{appName}}* — Verification Code',
+    '',
+    'Your one-time password (OTP) is:',
+    '',
+    '{{otp}}',
+    '',
+    'Valid for *{{expiry}} minutes*.',
+    'Do not share this code with anyone.',
+  ].join('\n'),
+  [
+    '*{{appName}}* Security Check',
+    '',
+    'Here is your verification code:',
+    '',
+    '{{otp}}',
+    '',
+    'This code expires in *{{expiry}} minutes*. Please keep it private.',
+  ].join('\n'),
+  [
+    'Verification for *{{appName}}*',
+    '',
+    'Use this one-time code to continue:',
+    '',
+    '{{otp}}',
+    '',
+    'Expires in *{{expiry}} minutes*. For your security, never share this code.',
+  ].join('\n'),
+  [
+    '*{{appName}}* One-Time Code',
+    '',
+    'Enter the following code to verify your phone number:',
+    '',
+    '{{otp}}',
+    '',
+    'Valid for *{{expiry}} minutes*. If you did not request this, safely ignore it.',
+  ].join('\n'),
+];
 
 const FOOTNOTE_VARIATIONS = [
   'Do not share this code with anyone.',
@@ -19,17 +108,53 @@ const INTRO_VARIATIONS = [
   'Your one-time password (OTP) is:',
   'Here is your verification code:',
   'Use this one-time code to continue:',
+  'Enter the following code to verify your phone number:',
 ];
 
-setInterval(() => {
+function pruneExpiredState() {
   const now = Date.now();
-  for (const [key, record] of otpStore.entries()) {
-    if (record.expiresAt <= now) otpStore.delete(key);
+  const state = getDbOtpState();
+  let dirty = false;
+
+  for (const [key, record] of Object.entries(state.otps)) {
+    if (!record || record.expiresAt <= now) {
+      delete state.otps[key];
+      dirty = true;
+    }
   }
-  for (const [phone, until] of recipientCooldowns.entries()) {
-    if (until <= now) recipientCooldowns.delete(phone);
+  for (const [key, entry] of Object.entries(state.idempotency)) {
+    if (!entry || entry.expiresAt <= now) {
+      delete state.idempotency[key];
+      dirty = true;
+    }
   }
-}, 60_000).unref();
+  for (const [phone, timestamps] of Object.entries(state.recipientHistory)) {
+    const kept = Array.isArray(timestamps) ? timestamps.filter((ts) => now - ts < HOUR_MS) : [];
+    if (kept.length === 0) {
+      delete state.recipientHistory[phone];
+      dirty = true;
+    } else if (kept.length !== timestamps.length) {
+      state.recipientHistory[phone] = kept;
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    persistDbOtpState();
+  }
+}
+
+setInterval(pruneExpiredState, 60_000).unref();
+
+export function resetOtpStateForTests() {
+  cachedPepper = null;
+  cachedPepperDir = null;
+  const state = getDbOtpState();
+  for (const k of Object.keys(state.otps)) delete state.otps[k];
+  for (const k of Object.keys(state.idempotency)) delete state.idempotency[k];
+  for (const k of Object.keys(state.recipientHistory)) delete state.recipientHistory[k];
+  persistDbOtpState();
+}
 
 export function normalizePhone(raw) {
   if (typeof raw !== 'string') return '';
@@ -89,18 +214,26 @@ export function renderOtpMessage({
   boldOtp = true,
   spintaxEnabled = false,
 }) {
-  let body = (template || DEFAULT_TEMPLATE).trim();
-  const formattedOtp = formatOtpValue(otp, otpStyle, boldOtp);
+  const rawTemplate = (template || DEFAULT_TEMPLATE).trim();
+  const isDefaultTemplate = rawTemplate === DEFAULT_TEMPLATE.trim();
+  let body = rawTemplate;
+
+  // Always preserve exact bold OTP code when rotating Baileys variants
+  const effectiveBold = isDefaultTemplate && spintaxEnabled ? true : boldOtp;
+  const formattedOtp = formatOtpValue(otp, otpStyle, effectiveBold);
   const expiryMinutes = Math.max(1, Math.round(ttlSeconds / 60));
 
   if (spintaxEnabled) {
-    body = applyInlineSpintax(body);
-    // Subtle anti-fingerprint variation on standard default phrases
-    if (body.includes('Your one-time password (OTP) is:')) {
-      body = body.replace('Your one-time password (OTP) is:', pickRandom(INTRO_VARIATIONS));
-    }
-    if (body.includes('Do not share this code with anyone.')) {
-      body = body.replace('Do not share this code with anyone.', pickRandom(FOOTNOTE_VARIATIONS));
+    if (isDefaultTemplate) {
+      body = pickRandom(BAILEYS_MESSAGE_VARIANTS);
+    } else {
+      body = applyInlineSpintax(body);
+      if (body.includes('Your one-time password (OTP) is:')) {
+        body = body.replace('Your one-time password (OTP) is:', pickRandom(INTRO_VARIATIONS));
+      }
+      if (body.includes('Do not share this code with anyone.')) {
+        body = body.replace('Do not share this code with anyone.', pickRandom(FOOTNOTE_VARIATIONS));
+      }
     }
   }
 
@@ -110,71 +243,187 @@ export function renderOtpMessage({
     .replaceAll('{{expiry}}', String(expiryMinutes));
 }
 
-export function checkRecipientCooldown(phone, cooldownSeconds = 60) {
-  if (cooldownSeconds <= 0) return { limited: false, retryAfter: 0 };
-  const until = recipientCooldowns.get(phone);
-  if (until && until > Date.now()) {
+export function checkRecipientRateLimits(phone, { cooldownSeconds = 60, maxPerHour = 5 } = {}) {
+  const now = Date.now();
+  const state = getDbOtpState();
+  const rawHistory = Array.isArray(state.recipientHistory[phone]) ? state.recipientHistory[phone] : [];
+  const recentHour = rawHistory.filter((ts) => now - ts < HOUR_MS).sort((a, b) => a - b);
+
+  if (recentHour.length !== rawHistory.length) {
+    if (recentHour.length === 0) {
+      delete state.recipientHistory[phone];
+    } else {
+      state.recipientHistory[phone] = recentHour;
+    }
+    persistDbOtpState();
+  }
+
+  // 1. Check short per-phone resend cooldown (default 60s)
+  if (cooldownSeconds > 0 && recentHour.length > 0) {
+    const lastSentAt = recentHour[recentHour.length - 1];
+    const cooldownUntil = lastSentAt + cooldownSeconds * 1000;
+    if (cooldownUntil > now) {
+      const retryAfter = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+      return {
+        limited: true,
+        reason: 'cooldown',
+        retryAfter,
+        message: `Please wait ${retryAfter}s before requesting another OTP for this number.`,
+      };
+    }
+  }
+
+  // 2. Check rolling hourly cap per phone (default 5/hour)
+  if (maxPerHour > 0 && recentHour.length >= maxPerHour) {
+    const oldestInWindow = recentHour[0];
+    const retryAfter = Math.max(1, Math.ceil((oldestInWindow + HOUR_MS - now) / 1000));
     return {
       limited: true,
-      retryAfter: Math.ceil((until - Date.now()) / 1000),
+      reason: 'hourly_limit',
+      retryAfter,
+      message: `Hourly OTP limit reached for this number. Retry in ${retryAfter}s.`,
     };
   }
-  return { limited: false, retryAfter: 0 };
+
+  return { limited: false, reason: null, retryAfter: 0, message: null };
+}
+
+export function checkRecipientCooldown(phone, cooldownSeconds = 60) {
+  return checkRecipientRateLimits(phone, { cooldownSeconds, maxPerHour: 0 });
+}
+
+export function recordRecipientSend(phone, cooldownSeconds = 60) {
+  const now = Date.now();
+  const state = getDbOtpState();
+  const recent = (Array.isArray(state.recipientHistory[phone]) ? state.recipientHistory[phone] : []).filter(
+    (ts) => now - ts < HOUR_MS
+  );
+  if (cooldownSeconds >= 0) {
+    recent.push(now);
+  }
+  state.recipientHistory[phone] = recent;
+  persistDbOtpState();
 }
 
 export function startRecipientCooldown(phone, cooldownSeconds = 60) {
-  if (cooldownSeconds <= 0) return;
-  recipientCooldowns.set(phone, Date.now() + cooldownSeconds * 1000);
+  recordRecipientSend(phone, cooldownSeconds);
 }
 
-function hashOtp(appId, phone, otp) {
-  return crypto.createHash('sha256').update(`${appId}:${phone}:${otp}`).digest('hex');
+// ---------- Idempotency ----------
+function idempotencyStoreKey(appId, idempotencyKey) {
+  const keyHash = crypto.createHash('sha256').update(String(idempotencyKey)).digest('hex');
+  return `${appId}:${keyHash}`;
+}
+
+export function getIdempotentSend(appId, idempotencyKey, phone) {
+  const cleanKey = String(idempotencyKey || '').trim();
+  if (!cleanKey) return { hit: false, conflict: false };
+
+  pruneExpiredState();
+  const state = getDbOtpState();
+  const entry = state.idempotency[idempotencyStoreKey(appId, cleanKey)];
+  if (!entry) return { hit: false, conflict: false };
+
+  const phoneHash = hashOtp('idem', appId, phone);
+  if (!verifyHash(entry.phoneHash, phoneHash)) {
+    return { hit: false, conflict: true };
+  }
+
+  return { hit: true, conflict: false, response: entry.response };
+}
+
+export function saveIdempotentSend(appId, idempotencyKey, phone, response, ttlSeconds = 300) {
+  const cleanKey = String(idempotencyKey || '').trim();
+  if (!cleanKey) return;
+
+  const state = getDbOtpState();
+  state.idempotency[idempotencyStoreKey(appId, cleanKey)] = {
+    phoneHash: hashOtp('idem', appId, phone),
+    response,
+    expiresAt: Date.now() + ttlSeconds * 1000,
+  };
+  persistDbOtpState();
+}
+
+// ---------- Hashed OTP Storage (SHA-256(pepper + phone + otp)) ----------
+export function hashOtp(appId, phone, otp) {
+  const pepper = getOtpPepper();
+  return crypto
+    .createHash('sha256')
+    .update(`${pepper}:${appId}:${phone}:${otp}`)
+    .digest('hex');
 }
 
 function verifyHash(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
   const bufA = Buffer.from(a, 'hex');
   const bufB = Buffer.from(b, 'hex');
-  if (bufA.length !== bufB.length) return false;
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function saveOtp(appId, phone, otp, ttlSeconds = 300) {
+export function saveOtp(appId, phone, otp, ttlSeconds = getDefaultOtpTtlSeconds()) {
+  const state = getDbOtpState();
   const key = `${appId}:${phone}`;
   const expiresAt = Date.now() + ttlSeconds * 1000;
-  otpStore.set(key, {
+  state.otps[key] = {
     hash: hashOtp(appId, phone, otp),
     expiresAt,
     attempts: 0,
-  });
+  };
+  persistDbOtpState();
   return expiresAt;
 }
 
-export function verifyOtp(appId, phone, otp, maxAttempts = DEFAULT_MAX_ATTEMPTS) {
+export function verifyOtp(appId, phone, otp, maxAttempts = getMaxVerifyAttempts()) {
+  const state = getDbOtpState();
   const key = `${appId}:${phone}`;
-  const record = otpStore.get(key);
+  const record = state.otps[key];
+
   if (!record) {
     return { ok: false, status: 400, error: 'OTP not found or already used.' };
   }
   if (Date.now() > record.expiresAt) {
-    otpStore.delete(key);
+    delete state.otps[key];
+    persistDbOtpState();
     return { ok: false, status: 400, error: 'OTP expired. Request a new one.' };
   }
   if (record.attempts >= maxAttempts) {
-    otpStore.delete(key);
-    return { ok: false, status: 429, error: 'Too many invalid attempts. Request a new OTP.' };
+    delete state.otps[key];
+    persistDbOtpState();
+    return {
+      ok: false,
+      status: 429,
+      error: 'Too many invalid attempts. Request a new OTP.',
+      attemptsLeft: 0,
+    };
   }
 
   record.attempts += 1;
   const candidate = hashOtp(appId, phone, otp);
   if (!verifyHash(record.hash, candidate)) {
+    const attemptsLeft = Math.max(0, maxAttempts - record.attempts);
+    if (attemptsLeft === 0) {
+      delete state.otps[key];
+      persistDbOtpState();
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many invalid attempts. Request a new OTP.',
+        attemptsLeft: 0,
+      };
+    }
+    persistDbOtpState();
     return {
       ok: false,
       status: 400,
       error: 'Invalid OTP.',
-      attemptsLeft: Math.max(0, maxAttempts - record.attempts),
+      attemptsLeft,
     };
   }
 
-  otpStore.delete(key);
+  // Burn OTP immediately on success
+  delete state.otps[key];
+  persistDbOtpState();
   return { ok: true };
 }

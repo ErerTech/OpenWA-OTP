@@ -94,6 +94,44 @@ Full **JavaScript**, **Node.js**, and **Python** examples are built right into t
 
 - **Render:** `render.yaml` included (`pnpm install && pnpm build` → `pnpm start`). Set `ADMIN_PASSWORD` and attach a Persistent Disk for `auth_info/` & `data/`.
 - **Meta Cloud API:** Set `WHATSAPP_PROVIDER=meta`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_ACCESS_TOKEN` in `.env`.
+- **Hybrid Failover (Recommended for Production):** Set `WHATSAPP_PROVIDER=hybrid` alongside Meta Cloud API credentials to use healthy Baileys senders first and automatically fall back to Meta when no Baileys sender is connected or all have hit their hourly/daily caps.
+
+---
+
+## Hardening & Production Configuration
+
+- **Pre-send WhatsApp existence check:** Calls `sock.onWhatsApp(jid)` before delivery; unregistered numbers return HTTP `404` `{ "ok": false, "error": "not_on_whatsapp" }` without penalizing the sender or falling back to Meta.
+- **Anti-ban queue & circuit breaker:** Enforces `SENDER_MAX_PER_HOUR` (`25`), `SENDER_MAX_PER_DAY` (`150`), random pacing (`QUEUE_MIN_DELAY_MS`–`QUEUE_MAX_DELAY_MS`, default `1500–4000ms`), optional brief `composing` presence (`BAILEYS_COMPOSING_PRESENCE`), and safe OTP message variation (`BAILEYS_SPINTAX`). Auth/ban errors (`loggedOut`, `401`, `403`) or `SENDER_CIRCUIT_BREAKER_THRESHOLD` (`3`) consecutive failures open the sender circuit, rotate to the next healthy sender, and POST a sanitized alert to `ALERT_WEBHOOK_URL`.
+- **OTP security & anti-bombing:** Generates codes with `crypto.randomInt`, stores only `SHA-256(pepper + appId + phone + otp)` (`OTP_PEPPER`), verifies with `crypto.timingSafeEqual`, enforces `OTP_TTL_SECONDS` (`300`), burns OTPs on success or after `MAX_VERIFY_ATTEMPTS` (`5`), supports `Idempotency-Key` on `POST /api/v1/apps/:slug/send-otp`, and enforces `RECIPIENT_COOLDOWN_SECONDS` (`60`) + `MAX_OTPS_PER_PHONE_PER_HOUR` (`5`) returning `429` with `Retry-After`.
+- **Crash-safe auth state & redaction:** Stores Baileys credentials atomically with `.tmp` + `fsync` + `.bak` recovery under `OPENWA_DATA_DIR` (default `data/auth_info/`). Masks phones (`+prefix****last3`) and redacts `wa_live_...` keys / Bearer tokens across logs, alerts, and responses.
+- **Readiness probe:** `GET /health/ready` returns `200` (or `503` if no delivery path is ready) with `{ ok, provider, connectedSenders, totalSenders, queueDepth, metaConfigured }`.
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WHATSAPP_PROVIDER` | `hybrid` | `baileys`, `meta`, or `hybrid` |
+| `SENDER_MAX_PER_HOUR` | `25` | Per-sender hourly send cap |
+| `SENDER_MAX_PER_DAY` | `150` | Per-sender daily send cap |
+| `QUEUE_MIN_DELAY_MS` / `QUEUE_MAX_DELAY_MS` | `1500` / `4000` | Random anti-ban pacing between Baileys sends |
+| `BAILEYS_COMPOSING_PRESENCE` | `true` | Brief `composing` presence before delivery |
+| `SENDER_CIRCUIT_BREAKER_THRESHOLD` | `3` | Consecutive failures before marking sender `unhealthy` |
+| `SENDER_COOLDOWN_MINUTES` | `15` | Circuit-breaker cooldown duration |
+| `ALERT_WEBHOOK_URL` | *(empty)* | Optional webhook for circuit-open alerts |
+| `OTP_PEPPER` | *(auto-generated)* | Secret pepper for hashed OTP storage |
+| `OTP_TTL_SECONDS` | `300` | OTP expiration TTL |
+| `MAX_VERIFY_ATTEMPTS` | `5` | Wrong attempts before burning OTP |
+| `RECIPIENT_COOLDOWN_SECONDS` | `60` | Minimum seconds between sends to one phone |
+| `MAX_OTPS_PER_PHONE_PER_HOUR` | `5` | Rolling hourly send cap per phone |
+| `OPENWA_DATA_DIR` | `./data` | Persistent storage for DB, secrets, and atomic auth state |
+
+### Tests
+
+```bash
+npm run typecheck
+npm run build
+npm test
+```
 
 ---
 

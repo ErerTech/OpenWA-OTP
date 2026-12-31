@@ -27,12 +27,24 @@ interface SenderAuthViewProps {
 const STATUS_STYLE: Record<string, { label: string; cls: string }> = {
   active: { label: 'Active', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700' },
   cooldown: { label: 'Cooldown', cls: 'border-amber-200 bg-amber-50 text-amber-800' },
+  unhealthy: { label: 'Unhealthy', cls: 'border-red-200 bg-red-50 text-red-700' },
   paused: { label: 'Paused', cls: 'border-zinc-200 bg-zinc-100 text-zinc-600' },
   awaiting_code: { label: 'Enter Code', cls: 'border-amber-200 bg-amber-50 text-amber-800' },
   connecting: { label: 'Connecting', cls: 'border-amber-200 bg-amber-50 text-amber-800' },
   disconnected: { label: 'Offline', cls: 'border-zinc-200 bg-zinc-50 text-zinc-600' },
   banned: { label: 'Banned', cls: 'border-red-200 bg-red-50 text-red-700' },
 };
+
+function quotaPct(count: number, cap: number): number {
+  if (cap <= 0) return 0;
+  return Math.min(100, Math.round((count / cap) * 100));
+}
+
+function quotaBarColor(pct: number): string {
+  if (pct >= 90) return 'bg-red-500';
+  if (pct >= 70) return 'bg-amber-500';
+  return 'bg-emerald-500';
+}
 
 export function SenderAuthView({
   pool,
@@ -53,7 +65,6 @@ export function SenderAuthView({
   const [repairPhone, setRepairPhone] = useState('');
   const [repairBusy, setRepairBusy] = useState(false);
 
-  // Keep advanced anti-ban settings collapsed by default so UI stays super simple!
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [spintaxEnabled, setSpintaxEnabled] = useState(settings.spintaxEnabled);
   const [minDelayMs, setMinDelayMs] = useState(String(settings.minDelayMs));
@@ -62,6 +73,9 @@ export function SenderAuthView({
   const [dailyCap, setDailyCap] = useState(String(settings.dailyCap));
   const [recipientCooldownSeconds, setRecipientCooldownSeconds] = useState(
     String(settings.recipientCooldownSeconds)
+  );
+  const [maxOtpsPerPhonePerHour, setMaxOtpsPerPhonePerHour] = useState(
+    String(settings.maxOtpsPerPhonePerHour ?? 5)
   );
   const [ipAllowlistEnabled, setIpAllowlistEnabled] = useState(settings.ipAllowlistEnabled);
   const [ipAllowlistText, setIpAllowlistText] = useState(settings.ipAllowlist.join('\n'));
@@ -74,9 +88,12 @@ export function SenderAuthView({
     setMaxPerHour(String(settings.maxPerHour));
     setDailyCap(String(settings.dailyCap));
     setRecipientCooldownSeconds(String(settings.recipientCooldownSeconds));
+    setMaxOtpsPerPhonePerHour(String(settings.maxOtpsPerPhonePerHour ?? 5));
     setIpAllowlistEnabled(settings.ipAllowlistEnabled);
     setIpAllowlistText(settings.ipAllowlist.join('\n'));
   }, [settings]);
+
+  const supportsPairing = pool.provider === 'baileys' || pool.provider === 'hybrid';
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault();
@@ -116,6 +133,7 @@ export function SenderAuthView({
         maxPerHour: Number(maxPerHour),
         dailyCap: Number(dailyCap),
         recipientCooldownSeconds: Number(recipientCooldownSeconds),
+        maxOtpsPerPhonePerHour: Number(maxOtpsPerPhonePerHour),
         ipAllowlistEnabled,
         ipAllowlist: ipAllowlistText
           .split(/[\n,]/)
@@ -130,14 +148,30 @@ export function SenderAuthView({
   return (
     <div className="flex w-full min-w-0 flex-col gap-4">
       {/* Add WhatsApp Number */}
-      {pool.provider === 'baileys' && (
+      {supportsPairing && (
         <section className="w-full min-w-0 rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-xs sm:p-5">
-          <h2 className="m-0 text-[15px] font-semibold text-zinc-900">
-            Connect a WhatsApp Number
-          </h2>
-          <p className="mt-0.5 text-[13px] text-zinc-500">
-            Get an 8-digit code — add 1 or more numbers for automatic rotation.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="m-0 text-[15px] font-semibold text-zinc-900">
+                Connect a WhatsApp Number
+              </h2>
+              <p className="mt-0.5 text-[13px] text-zinc-500">
+                Get an 8-digit code — add 1 or more numbers for automatic LRU rotation &amp; failover.
+              </p>
+            </div>
+            {pool.provider === 'hybrid' && (
+              <span
+                className={cn(
+                  'rounded-full border px-2.5 py-0.5 text-[11px] font-semibold',
+                  pool.metaConfigured
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-amber-200 bg-amber-50 text-amber-800'
+                )}
+              >
+                Meta Failover {pool.metaConfigured ? 'Armed' : 'Not Configured'}
+              </span>
+            )}
+          </div>
 
           <form onSubmit={handleAdd} className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_1fr_auto]">
             <input
@@ -154,7 +188,7 @@ export function SenderAuthView({
               required
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="Phone (e.g. 919876543210)"
+              placeholder="Phone (e.g. 251911223344)"
               className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-[14px] text-zinc-900 tabular-nums focus:border-emerald-600"
             />
             <button
@@ -191,6 +225,10 @@ export function SenderAuthView({
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 w-full min-w-0">
             {pool.senders.map((sender) => {
               const st = STATUS_STYLE[sender.status] || STATUS_STYLE.disconnected;
+              const hourPct = quotaPct(sender.hourCount, sender.maxPerHour);
+              const dayPct = quotaPct(sender.dayCount, sender.dailyCap);
+              const failures = sender.consecutiveFailures ?? 0;
+
               return (
                 <article
                   key={sender.id}
@@ -245,14 +283,44 @@ export function SenderAuthView({
                     </p>
                   )}
 
-                  <div className="flex items-center gap-4 text-[12px] text-zinc-500 tabular-nums">
-                    <span>
-                      Today: <strong className="text-zinc-900">{sender.dayCount}/{sender.dailyCap}</strong>
-                    </span>
-                    <span>
-                      Hour: <strong className="text-zinc-900">{sender.hourCount}/{sender.maxPerHour}</strong>
-                    </span>
+                  {/* Hourly & Daily Quota Usage Bars */}
+                  <div className="grid grid-cols-2 gap-3 text-[12px] text-zinc-500 tabular-nums">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span>Hourly Quota</span>
+                        <strong className="text-zinc-900">
+                          {sender.hourCount}/{sender.maxPerHour}
+                        </strong>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+                        <div
+                          className={cn('h-full rounded-full transition-all', quotaBarColor(hourPct))}
+                          style={{ width: `${hourPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span>Daily Quota</span>
+                        <strong className="text-zinc-900">
+                          {sender.dayCount}/{sender.dailyCap}
+                        </strong>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+                        <div
+                          className={cn('h-full rounded-full transition-all', quotaBarColor(dayPct))}
+                          style={{ width: `${dayPct}%` }}
+                        />
+                      </div>
+                    </div>
                   </div>
+
+                  {failures > 0 && (
+                    <p className="m-0 text-[11.5px] font-medium text-amber-700 tabular-nums">
+                      Consecutive failures: {failures}
+                    </p>
+                  )}
 
                   {repairingId === sender.id && (
                     <form
@@ -265,7 +333,7 @@ export function SenderAuthView({
                         required
                         value={repairPhone}
                         onChange={(e) => setRepairPhone(e.target.value)}
-                        placeholder="919876543210"
+                        placeholder="251911223344"
                         className="min-w-0 flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-[13px] tabular-nums"
                       />
                       <button
@@ -303,7 +371,7 @@ export function SenderAuthView({
                       type="button"
                       onClick={() => {
                         setRepairingId(repairingId === sender.id ? null : sender.id);
-                        setRepairPhone((sender.phone || '').replace(/\D/g, ''));
+                        setRepairPhone('');
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12.5px] font-medium text-zinc-700 hover:bg-zinc-50 active:scale-[0.98]"
                     >
@@ -327,7 +395,7 @@ export function SenderAuthView({
         )}
       </section>
 
-      {/* Collapsible Advanced Safety Settings (keeps UI clean & simple!) */}
+      {/* Collapsible Advanced Safety Settings */}
       <section className="w-full min-w-0 rounded-2xl border border-zinc-200/80 bg-white shadow-xs">
         <button
           type="button"
@@ -341,7 +409,7 @@ export function SenderAuthView({
                 Anti-Ban &amp; Safety Settings
               </div>
               <div className="text-[12px] text-zinc-500">
-                Delay queue, daily caps, spin-tax &amp; optional IP allowlist
+                Queue jitter, per-sender caps, per-phone hourly limit, variation &amp; IP allowlist
               </div>
             </div>
           </div>
@@ -358,7 +426,7 @@ export function SenderAuthView({
             onSubmit={handleSettingsSubmit}
             className="flex flex-col gap-4 border-t border-zinc-100 px-4 py-4 sm:px-5"
           >
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <label className="flex flex-col gap-1 text-[12px] font-semibold text-zinc-700">
                 Min Delay (ms)
                 <input
@@ -414,6 +482,17 @@ export function SenderAuthView({
                   className="rounded-lg border border-zinc-300 px-2.5 py-2 text-[13.5px] font-normal tabular-nums"
                 />
               </label>
+              <label className="flex flex-col gap-1 text-[12px] font-semibold text-zinc-700">
+                Max / Phone / Hr
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={maxOtpsPerPhonePerHour}
+                  onChange={(e) => setMaxOtpsPerPhonePerHour(e.target.value)}
+                  className="rounded-lg border border-zinc-300 px-2.5 py-2 text-[13.5px] font-normal tabular-nums"
+                />
+              </label>
             </div>
 
             <div className="flex flex-col gap-2.5">
@@ -424,7 +503,7 @@ export function SenderAuthView({
                   onChange={(e) => setSpintaxEnabled(e.target.checked)}
                   className="size-4 rounded accent-emerald-600"
                 />
-                <span>Vary greeting/footer text slightly to avoid spam flags</span>
+                <span>Rotate safe OTP message variants to reduce automated spam flags</span>
               </label>
 
               <label className="flex cursor-pointer items-center gap-2.5 text-[13px] text-zinc-800">

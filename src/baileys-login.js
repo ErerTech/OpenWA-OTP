@@ -1,9 +1,11 @@
+import path from 'node:path';
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
+import { useAtomicFileAuthState } from './atomic-auth-state.js';
+import { getAuthRootDir } from './store.js';
 
 const phoneNumber = (process.argv[2] || '').replace(/\D/g, '');
 if (!phoneNumber) {
@@ -14,7 +16,8 @@ if (!phoneNumber) {
 let pairingRequested = false;
 
 async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState('auth_info');
+  const authDir = path.join(getAuthRootDir(), 'cli_default');
+  const { state, saveCreds } = await useAtomicFileAuthState(authDir);
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -25,13 +28,15 @@ async function start() {
     browser: ['Ubuntu', 'Chrome', '20.0.04'],
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', () => {
+    saveCreds().catch(() => {});
+  });
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
-      console.log('WHATSAPP_CONNECTED:', sock.user?.id || 'connected');
+      console.log('WHATSAPP_CONNECTED');
     }
 
     if (connection === 'close') {

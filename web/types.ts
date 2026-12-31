@@ -5,6 +5,7 @@ export type ViewId = 'overview' | 'auth' | 'apps' | 'test' | 'docs';
 export type SenderState =
   | 'active'
   | 'cooldown'
+  | 'unhealthy'
   | 'paused'
   | 'connecting'
   | 'awaiting_code'
@@ -57,6 +58,7 @@ export interface SenderInfo {
   label: string;
   phone: string | null;
   status: SenderState;
+  health?: string;
   paused: boolean;
   ready: boolean;
   hasSession: boolean;
@@ -65,6 +67,7 @@ export interface SenderInfo {
   cooldownUntil: string | null;
   lastError: string | null;
   lastUsedAt: string | null;
+  consecutiveFailures?: number;
   createdAt: string;
   hourCount: number;
   dayCount: number;
@@ -75,24 +78,31 @@ export interface SenderInfo {
 }
 
 export interface SenderPoolSnapshot {
-  provider: 'baileys' | 'meta' | 'dev';
+  provider: 'baileys' | 'meta' | 'hybrid' | 'dev';
   ready: boolean;
   activeCount: number;
+  connectedSenders?: number;
   cooldownCount: number;
+  unhealthyCount?: number;
   bannedCount: number;
   totalCount: number;
+  queueDepth: number;
+  metaConfigured: boolean;
   rotationMode: string;
   senders: SenderInfo[];
 }
 
 export interface WhatsAppStatus {
-  provider: 'baileys' | 'meta' | 'dev';
+  provider: 'baileys' | 'meta' | 'hybrid' | 'dev';
   status: string;
   ready: boolean;
   activeCount: number;
   totalCount: number;
   cooldownCount: number;
+  unhealthyCount?: number;
   bannedCount: number;
+  queueDepth: number;
+  metaConfigured: boolean;
   rotationMode: string;
 }
 
@@ -100,11 +110,15 @@ export interface GatewaySettings {
   ipAllowlistEnabled: boolean;
   ipAllowlist: string[];
   spintaxEnabled: boolean;
+  composingPresence?: boolean;
   recipientCooldownSeconds: number;
+  maxOtpsPerPhonePerHour?: number;
   minDelayMs: number;
   maxDelayMs: number;
   maxPerHour: number;
   dailyCap: number;
+  circuitBreakerThreshold?: number;
+  cooldownMinutes?: number;
 }
 
 export interface SummaryStats {

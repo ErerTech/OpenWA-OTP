@@ -1,4 +1,4 @@
-import { ArrowRight, CheckCircle2, RefreshCw, Smartphone } from 'lucide-react';
+import { AlertTriangle, ArrowRight, CheckCircle2, RefreshCw, Smartphone } from 'lucide-react';
 import { ActivityList } from '../components/ActivityList';
 import { cn } from '../lib/utils';
 import type { ActivityLog, SummaryStats, ViewId, WhatsAppStatus } from '../types';
@@ -13,6 +13,13 @@ interface OverviewViewProps {
   onRefreshLogs: () => void;
 }
 
+const PROVIDER_LABEL: Record<WhatsAppStatus['provider'], string> = {
+  hybrid: 'Hybrid (Baileys + Meta)',
+  baileys: 'Baileys Pool',
+  meta: 'Meta Cloud API',
+  dev: 'DEV Simulator',
+};
+
 export function OverviewView({
   whatsapp,
   stats,
@@ -25,17 +32,39 @@ export function OverviewView({
   const ready = whatsapp.ready;
   const activeCount = whatsapp.activeCount || 0;
   const totalCount = whatsapp.totalCount || 0;
+  const unhealthyCount = whatsapp.unhealthyCount || 0;
+  const cooldownCount = whatsapp.cooldownCount || 0;
+  const hasSenderAlerts = unhealthyCount > 0 || cooldownCount > 0;
 
   const metrics = [
-    { label: 'Active Numbers', value: whatsapp.provider === 'meta' ? 'Meta' : `${activeCount}/${totalCount}` },
-    { label: 'Apps', value: stats.appsCount },
+    {
+      label: 'Active Numbers',
+      value: whatsapp.provider === 'meta' ? (whatsapp.metaConfigured ? 'Meta' : 'Unset') : `${activeCount}/${totalCount}`,
+    },
+    { label: 'Queue Depth', value: whatsapp.queueDepth ?? 0 },
     { label: 'OTPs Sent', value: stats.sent },
     { label: 'Verified', value: stats.verified },
   ];
 
+  const bannerTitle = ready
+    ? whatsapp.provider === 'meta'
+      ? 'WhatsApp Cloud API ready'
+      : whatsapp.provider === 'hybrid'
+        ? activeCount > 0
+          ? `${activeCount} Baileys ${activeCount === 1 ? 'sender' : 'senders'} ready · Meta failover ${whatsapp.metaConfigured ? 'armed' : 'unset'}`
+          : 'No Baileys senders active · Meta Cloud API failover ready'
+        : `${activeCount} WhatsApp ${activeCount === 1 ? 'number' : 'numbers'} ready`
+    : 'No healthy delivery path ready';
+
+  const bannerSubtitle = ready
+    ? whatsapp.provider === 'hybrid'
+      ? 'Healthy Baileys senders handle traffic first with automatic Meta failover on outages or hourly caps.'
+      : 'OTPs rotate automatically across your connected numbers.'
+    : 'Connect a WhatsApp number or configure Meta Cloud API credentials to restore readiness.';
+
   return (
     <div className="flex w-full min-w-0 flex-col gap-4">
-      {/* Simple Status Banner */}
+      {/* Status Banner */}
       <div
         className={cn(
           'flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between',
@@ -52,18 +81,25 @@ export function OverviewView({
             {ready ? <CheckCircle2 className="size-5" /> : <Smartphone className="size-5" />}
           </div>
           <div className="min-w-0">
-            <p className="m-0 text-[14px] font-semibold text-zinc-900">
-              {ready
-                ? whatsapp.provider === 'meta'
-                  ? 'WhatsApp Cloud API connected'
-                  : `${activeCount} WhatsApp ${activeCount === 1 ? 'number' : 'numbers'} ready`
-                : 'Connect a WhatsApp number to start'}
-            </p>
-            <p className="mt-0.5 text-[13px] text-zinc-600">
-              {ready
-                ? 'OTPs rotate automatically across your connected numbers.'
-                : 'Open Numbers and enter your phone to get an 8-digit pairing code.'}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="m-0 text-[14px] font-semibold text-zinc-900">{bannerTitle}</p>
+              <span className="rounded-full border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-zinc-700">
+                {PROVIDER_LABEL[whatsapp.provider] || whatsapp.provider}
+              </span>
+              {(whatsapp.provider === 'hybrid' || whatsapp.provider === 'meta') && (
+                <span
+                  className={cn(
+                    'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+                    whatsapp.metaConfigured
+                      ? 'border-emerald-200 bg-white text-emerald-700'
+                      : 'border-amber-200 bg-white text-amber-700'
+                  )}
+                >
+                  Meta Failover: {whatsapp.metaConfigured ? 'Ready' : 'Not Configured'}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[13px] text-zinc-600">{bannerSubtitle}</p>
           </div>
         </div>
 
@@ -76,6 +112,19 @@ export function OverviewView({
           <ArrowRight className="size-3.5" />
         </button>
       </div>
+
+      {/* Sender Health Alert Strip */}
+      {hasSenderAlerts && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-900">
+          <AlertTriangle className="size-4 shrink-0 text-amber-600" />
+          <span>
+            Sender pool alert:
+            {unhealthyCount > 0 ? ` ${unhealthyCount} unhealthy (circuit open / re-pair needed)` : ''}
+            {unhealthyCount > 0 && cooldownCount > 0 ? ' ·' : ''}
+            {cooldownCount > 0 ? ` ${cooldownCount} in cooldown` : ''}.
+          </span>
+        </div>
+      )}
 
       {/* 4 Clean Stats */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -116,7 +165,7 @@ export function OverviewView({
           <div className="min-w-0">
             <h2 className="m-0 text-[15px] font-semibold text-zinc-900">Recent Activity</h2>
             <p className="mt-0.5 truncate text-[12px] text-zinc-500">
-              Masked numbers only — OTPs are never logged.
+              Masked numbers only — OTPs and API keys are never logged.
             </p>
           </div>
           <button

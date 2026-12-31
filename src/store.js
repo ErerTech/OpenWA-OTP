@@ -2,16 +2,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { maskPhone, sanitizeForLog } from './redact.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
-const DB_PATH = path.join(DATA_DIR, 'db.json');
-const DB_BAK_PATH = path.join(DATA_DIR, 'db.json.bak');
-const AUTH_ROOT_DIR = path.join(ROOT_DIR, 'auth_info');
+const LEGACY_AUTH_ROOT_DIR = path.join(ROOT_DIR, 'auth_info');
 
 const MAX_LOGS = 100;
+
+export { maskPhone, sanitizeForLog };
+
+export function getDataDir() {
+  return process.env.OPENWA_DATA_DIR
+    ? path.resolve(process.env.OPENWA_DATA_DIR)
+    : path.join(ROOT_DIR, 'data');
+}
+
+export function getDbPath() {
+  return path.join(getDataDir(), 'db.json');
+}
+
+export function getDbBakPath() {
+  return path.join(getDataDir(), 'db.json.bak');
+}
+
+export function getAuthRootDir() {
+  return path.join(getDataDir(), 'auth_info');
+}
 
 export const DEFAULT_TEMPLATE = [
   '*{{appName}}* — Verification Code',
@@ -25,15 +43,52 @@ export const DEFAULT_TEMPLATE = [
 ].join('\n');
 
 export function getDefaultSettings() {
+  const maxPerHour = Math.max(
+    1,
+    Number(process.env.SENDER_MAX_PER_HOUR || process.env.BAILEYS_MAX_PER_HOUR || 25)
+  );
+  const dailyCap = Math.max(
+    1,
+    Number(process.env.SENDER_MAX_PER_DAY || process.env.BAILEYS_DAILY_CAP || 150)
+  );
+  const minDelayMs = Math.max(
+    0,
+    Number(process.env.QUEUE_MIN_DELAY_MS ?? process.env.BAILEYS_MIN_DELAY_MS ?? 1500)
+  );
+  const maxDelayMs = Math.max(
+    minDelayMs,
+    Number(process.env.QUEUE_MAX_DELAY_MS ?? process.env.BAILEYS_MAX_DELAY_MS ?? 4000)
+  );
+  const recipientCooldownSeconds = Math.max(
+    0,
+    Number(process.env.RECIPIENT_COOLDOWN_SECONDS ?? 60)
+  );
+  const maxOtpsPerPhonePerHour = Math.max(
+    1,
+    Number(process.env.MAX_OTPS_PER_PHONE_PER_HOUR ?? 5)
+  );
+  const circuitBreakerThreshold = Math.max(
+    1,
+    Number(process.env.SENDER_CIRCUIT_BREAKER_THRESHOLD ?? 3)
+  );
+  const cooldownMinutes = Math.max(
+    1,
+    Number(process.env.SENDER_COOLDOWN_MINUTES ?? 15)
+  );
+
   return {
     ipAllowlistEnabled: false,
     ipAllowlist: [],
     spintaxEnabled: process.env.BAILEYS_SPINTAX !== 'false',
-    recipientCooldownSeconds: Math.max(10, Number(process.env.RECIPIENT_COOLDOWN_SECONDS || 60)),
-    minDelayMs: Math.max(500, Number(process.env.BAILEYS_MIN_DELAY_MS || 2500)),
-    maxDelayMs: Math.max(1000, Number(process.env.BAILEYS_MAX_DELAY_MS || 7500)),
-    maxPerHour: Math.max(1, Number(process.env.BAILEYS_MAX_PER_HOUR || 30)),
-    dailyCap: Math.max(1, Number(process.env.BAILEYS_DAILY_CAP || 150)),
+    composingPresence: process.env.BAILEYS_COMPOSING_PRESENCE !== 'false',
+    recipientCooldownSeconds,
+    maxOtpsPerPhonePerHour,
+    minDelayMs,
+    maxDelayMs,
+    maxPerHour,
+    dailyCap,
+    circuitBreakerThreshold,
+    cooldownMinutes,
   };
 }
 
@@ -64,6 +119,9 @@ function makeEmptyDb() {
     rotationState: { lastSenderId: null },
     settings: getDefaultSettings(),
     logs: [],
+    otps: {},
+    idempotency: {},
+    recipientHistory: {},
     createdAt: new Date().toISOString(),
   };
 }
@@ -93,8 +151,17 @@ function normalizeSenderCounters(sender) {
   }
   sender.counters = c;
 
-  // Release cooldown automatically if its timer has elapsed
-  if (sender.status === 'cooldown' && sender.cooldownUntil && Date.now() >= Date.parse(sender.cooldownUntil)) {
+  if (typeof sender.consecutiveFailures !== 'number' || !Number.isFinite(sender.consecutiveFailures)) {
+    sender.consecutiveFailures = 0;
+    changed = true;
+  }
+
+  // Release cooldown / unhealthy timer automatically if elapsed
+  if (
+    (sender.status === 'cooldown' || sender.status === 'unhealthy') &&
+    sender.cooldownUntil &&
+    Date.now() >= Date.parse(sender.cooldownUntil)
+  ) {
     sender.cooldownUntil = null;
     if (!sender.paused) {
       sender.status = 'disconnected';
@@ -131,9 +198,16 @@ function hydrateDb(parsed) {
         apiKeys: normalizeAppApiKeys(app),
       }))
     : [];
+  const senders = Array.isArray(parsed?.senders)
+    ? parsed.senders.map((s) => ({
+        ...s,
+        consecutiveFailures: Number(s?.consecutiveFailures || 0),
+      }))
+    : [];
+
   return {
     apps,
-    senders: Array.isArray(parsed?.senders) ? parsed.senders : [],
+    senders,
     rotationState: {
       lastSenderId: parsed?.rotationState?.lastSenderId || null,
     },
@@ -145,13 +219,49 @@ function hydrateDb(parsed) {
         : [],
     },
     logs: Array.isArray(parsed?.logs) ? parsed.logs : [],
+    otps: parsed?.otps && typeof parsed.otps === 'object' ? parsed.otps : {},
+    idempotency: parsed?.idempotency && typeof parsed.idempotency === 'object' ? parsed.idempotency : {},
+    recipientHistory:
+      parsed?.recipientHistory && typeof parsed.recipientHistory === 'object'
+        ? parsed.recipientHistory
+        : {},
     createdAt: parsed?.createdAt || new Date().toISOString(),
   };
 }
 
+function writeDbAtomic(targetDb) {
+  const dataDir = getDataDir();
+  const dbPath = getDbPath();
+  const dbBakPath = getDbBakPath();
+  ensureDir(dataDir);
+
+  if (fs.existsSync(dbPath)) {
+    try {
+      const existing = fs.readFileSync(dbPath, 'utf8');
+      JSON.parse(existing);
+      fs.copyFileSync(dbPath, dbBakPath);
+    } catch {
+      // keep previous valid backup intact
+    }
+  }
+
+  const tmpPath = `${dbPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(targetDb, null, 2), 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, dbPath);
+}
+
 function loadDb() {
-  ensureDir(DATA_DIR);
-  for (const candidatePath of [DB_PATH, DB_BAK_PATH]) {
+  const dataDir = getDataDir();
+  const dbPath = getDbPath();
+  const dbBakPath = getDbBakPath();
+  ensureDir(dataDir);
+  for (const candidatePath of [dbPath, dbBakPath]) {
     if (!fs.existsSync(candidatePath)) continue;
     try {
       const raw = fs.readFileSync(candidatePath, 'utf8');
@@ -162,45 +272,86 @@ function loadDb() {
     }
   }
   const fresh = makeEmptyDb();
-  fs.writeFileSync(DB_PATH, JSON.stringify(fresh, null, 2), 'utf8');
+  writeDbAtomic(fresh);
   return fresh;
 }
 
 let db = loadDb();
 
 function saveDb() {
-  ensureDir(DATA_DIR);
-  try {
-    if (fs.existsSync(DB_PATH)) {
-      fs.copyFileSync(DB_PATH, DB_BAK_PATH);
-    }
-  } catch {
-    // ignore backup copy error
-  }
-  const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
+  writeDbAtomic(db);
 }
 
-// Auto-migrate legacy single-sender auth_info/creds.json into auth_info/<senderId>/
+export function resetStoreForTests(customDataDir) {
+  if (customDataDir) {
+    process.env.OPENWA_DATA_DIR = customDataDir;
+  }
+  db = loadDb();
+}
+
+export function getDbOtpState() {
+  return {
+    otps: db.otps,
+    idempotency: db.idempotency,
+    recipientHistory: db.recipientHistory,
+  };
+}
+
+export function persistDbOtpState() {
+  saveDb();
+}
+
+function copyDirRecursive(src, dst) {
+  ensureDir(dst);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(from, to);
+    } else if (entry.isFile() && !fs.existsSync(to)) {
+      fs.copyFileSync(from, to);
+    }
+  }
+}
+
+// Auto-migrate legacy auth_info/ layouts into data/auth_info/<senderId>/
 export function migrateLegacySingleSenderIfNeeded() {
-  const legacyCreds = path.join(AUTH_ROOT_DIR, 'creds.json');
-  if (!fs.existsSync(legacyCreds)) return null;
-  if (db.senders.length > 0) return null;
+  const authRootDir = getAuthRootDir();
+  ensureDir(authRootDir);
+
+  // Migrate legacy auth_info/<senderId>/ subdirectories into data/auth_info/<senderId>/
+  if (fs.existsSync(LEGACY_AUTH_ROOT_DIR) && path.resolve(LEGACY_AUTH_ROOT_DIR) !== path.resolve(authRootDir)) {
+    for (const entry of fs.readdirSync(LEGACY_AUTH_ROOT_DIR, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const dst = path.join(authRootDir, entry.name);
+        if (!fs.existsSync(dst)) {
+          copyDirRecursive(path.join(LEGACY_AUTH_ROOT_DIR, entry.name), dst);
+        }
+      }
+    }
+  }
+
+  // Migrate legacy single-sender auth_info/creds.json
+  const legacyCreds = path.join(LEGACY_AUTH_ROOT_DIR, 'creds.json');
+  const dataLegacyCreds = path.join(authRootDir, 'creds.json');
+  const sourceDir = fs.existsSync(legacyCreds)
+    ? LEGACY_AUTH_ROOT_DIR
+    : fs.existsSync(dataLegacyCreds)
+      ? authRootDir
+      : null;
+
+  if (!sourceDir || db.senders.length > 0) return null;
 
   const senderId = 'sender_primary';
-  const targetDir = path.join(AUTH_ROOT_DIR, senderId);
+  const targetDir = path.join(authRootDir, senderId);
   ensureDir(targetDir);
 
-  for (const entry of fs.readdirSync(AUTH_ROOT_DIR, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
-    const from = path.join(AUTH_ROOT_DIR, entry.name);
+    const from = path.join(sourceDir, entry.name);
     const to = path.join(targetDir, entry.name);
-    try {
-      fs.renameSync(from, to);
-    } catch {
+    if (!fs.existsSync(to)) {
       fs.copyFileSync(from, to);
-      fs.unlinkSync(from);
     }
   }
 
@@ -214,6 +365,7 @@ export function migrateLegacySingleSenderIfNeeded() {
     cooldownUntil: null,
     lastError: null,
     lastUsedAt: null,
+    consecutiveFailures: 0,
     createdAt: new Date().toISOString(),
     counters: createEmptyCounters(),
   };
@@ -254,16 +406,6 @@ export function verifyApiKeyHash(providedKey, storedHash) {
   return crypto.timingSafeEqual(candidate, expected);
 }
 
-export function maskPhone(phone) {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (digits.length <= 4) return '••••';
-  const last4 = digits.slice(-4);
-  if (digits.length === 12 && digits.startsWith('91')) {
-    return `+91 ••••••${last4}`;
-  }
-  return `+${digits.slice(0, Math.min(2, digits.length - 4))} ••••••${last4}`;
-}
-
 // ---------- Settings ----------
 export function getSettings() {
   return { ...db.settings };
@@ -290,9 +432,16 @@ export function updateSettings(input = {}) {
   if (typeof input.spintaxEnabled === 'boolean') {
     next.spintaxEnabled = input.spintaxEnabled;
   }
+  if (typeof input.composingPresence === 'boolean') {
+    next.composingPresence = input.composingPresence;
+  }
   if (input.recipientCooldownSeconds !== undefined) {
     const val = Number(input.recipientCooldownSeconds);
     if (Number.isFinite(val)) next.recipientCooldownSeconds = Math.min(Math.max(Math.round(val), 0), 600);
+  }
+  if (input.maxOtpsPerPhonePerHour !== undefined) {
+    const val = Number(input.maxOtpsPerPhonePerHour);
+    if (Number.isFinite(val)) next.maxOtpsPerPhonePerHour = Math.min(Math.max(Math.round(val), 1), 100);
   }
   if (input.minDelayMs !== undefined) {
     const val = Number(input.minDelayMs);
@@ -313,6 +462,14 @@ export function updateSettings(input = {}) {
     const val = Number(input.dailyCap);
     if (Number.isFinite(val)) next.dailyCap = Math.min(Math.max(Math.round(val), 1), 5000);
   }
+  if (input.circuitBreakerThreshold !== undefined) {
+    const val = Number(input.circuitBreakerThreshold);
+    if (Number.isFinite(val)) next.circuitBreakerThreshold = Math.min(Math.max(Math.round(val), 1), 20);
+  }
+  if (input.cooldownMinutes !== undefined) {
+    const val = Number(input.cooldownMinutes);
+    if (Number.isFinite(val)) next.cooldownMinutes = Math.min(Math.max(Math.round(val), 1), 240);
+  }
 
   db.settings = next;
   saveDb();
@@ -320,18 +477,30 @@ export function updateSettings(input = {}) {
 }
 
 // ---------- Multi-Sender Pool ----------
+function deriveSenderHealth(effectiveStatus) {
+  if (effectiveStatus === 'active') return 'healthy';
+  if (effectiveStatus === 'cooldown') return 'cooldown';
+  if (effectiveStatus === 'unhealthy') return 'unhealthy';
+  if (effectiveStatus === 'banned') return 'banned';
+  if (effectiveStatus === 'paused') return 'paused';
+  return 'offline';
+}
+
 export function sanitizeSender(sender) {
   normalizeSenderCounters(sender);
   const c = sender.counters || createEmptyCounters();
+  const effectiveStatus = sender.paused ? 'paused' : sender.status;
   return {
     id: sender.id,
     label: sender.label,
-    phone: sender.phone || null,
-    status: sender.paused ? 'paused' : sender.status,
+    phone: sender.phone ? maskPhone(sender.phone) : null,
+    status: effectiveStatus,
+    health: deriveSenderHealth(effectiveStatus),
     paused: Boolean(sender.paused),
     cooldownUntil: sender.cooldownUntil || null,
-    lastError: sender.lastError || null,
+    lastError: sender.lastError ? sanitizeForLog(sender.lastError) : null,
     lastUsedAt: sender.lastUsedAt || null,
+    consecutiveFailures: Number(sender.consecutiveFailures || 0),
     createdAt: sender.createdAt,
     hourCount: c.hourCount || 0,
     dayCount: c.dayCount || 0,
@@ -359,11 +528,11 @@ export function getSenderById(id) {
   return s;
 }
 
-export function createSenderRecord({ label, phone = null }) {
+export function createSenderRecord({ id = null, label, phone = null }) {
   const cleanLabel = String(label || '').trim().slice(0, 40) || `Sender ${db.senders.length + 1}`;
-  const id = `sender_${crypto.randomBytes(6).toString('hex')}`;
+  const senderId = id || `sender_${crypto.randomBytes(6).toString('hex')}`;
   const sender = {
-    id,
+    id: senderId,
     label: cleanLabel,
     phone,
     jid: null,
@@ -372,6 +541,7 @@ export function createSenderRecord({ label, phone = null }) {
     cooldownUntil: null,
     lastError: null,
     lastUsedAt: null,
+    consecutiveFailures: 0,
     createdAt: new Date().toISOString(),
     counters: createEmptyCounters(),
   };
@@ -397,8 +567,13 @@ export function updateSenderRecord(id, patch = {}) {
     }
   }
   if (patch.cooldownUntil !== undefined) sender.cooldownUntil = patch.cooldownUntil;
-  if (patch.lastError !== undefined) sender.lastError = patch.lastError;
+  if (patch.lastError !== undefined) {
+    sender.lastError = patch.lastError ? sanitizeForLog(patch.lastError).slice(0, 180) : null;
+  }
   if (patch.lastUsedAt !== undefined) sender.lastUsedAt = patch.lastUsedAt;
+  if (typeof patch.consecutiveFailures === 'number') {
+    sender.consecutiveFailures = Math.max(0, Math.round(patch.consecutiveFailures));
+  }
   saveDb();
   return sender;
 }
@@ -410,6 +585,7 @@ export function recordSenderSendSuccess(id) {
   sender.counters.hourCount += 1;
   sender.counters.dayCount += 1;
   sender.counters.totalSent += 1;
+  sender.consecutiveFailures = 0;
   sender.lastUsedAt = new Date().toISOString();
   sender.lastError = null;
   db.rotationState.lastSenderId = id;
@@ -433,18 +609,22 @@ export function recordSenderSendSuccess(id) {
 
 export function recordSenderSendFailure(id, reason, { markStatus = null, cooldownMinutes = 0 } = {}) {
   const sender = getSenderById(id);
-  if (!sender) return;
+  if (!sender) return { sender: null, consecutiveFailures: 0 };
   normalizeSenderCounters(sender);
   sender.counters.totalFailed += 1;
-  sender.lastError = String(reason || 'Send failed').slice(0, 180);
+  sender.consecutiveFailures = Number(sender.consecutiveFailures || 0) + 1;
+  sender.lastError = sanitizeForLog(reason || 'Send failed').slice(0, 180);
   if (markStatus) {
     sender.status = markStatus;
   }
   if (cooldownMinutes > 0) {
-    sender.status = 'cooldown';
+    if (!markStatus) {
+      sender.status = 'cooldown';
+    }
     sender.cooldownUntil = new Date(Date.now() + cooldownMinutes * 60_000).toISOString();
   }
   saveDb();
+  return { sender, consecutiveFailures: sender.consecutiveFailures };
 }
 
 export function deleteSenderRecord(id) {
@@ -538,7 +718,8 @@ export function findAppByApiKey(apiKey) {
 
 function normalizeAppConfig(input = {}, fallback = {}) {
   const otpLength = Number(input.otpLength ?? fallback.otpLength ?? 6) === 4 ? 4 : 6;
-  const rawTtl = Number(input.otpTtlSeconds ?? fallback.otpTtlSeconds ?? 300);
+  const defaultTtl = Number(process.env.OTP_TTL_SECONDS || 300);
+  const rawTtl = Number(input.otpTtlSeconds ?? fallback.otpTtlSeconds ?? defaultTtl);
   const otpTtlSeconds = Number.isFinite(rawTtl)
     ? Math.min(Math.max(Math.round(rawTtl), 60), 1800)
     : 300;
@@ -758,12 +939,12 @@ export function addLog({ appId = null, appName = 'Gateway', event, status, phone
     id: crypto.randomUUID(),
     ts: new Date().toISOString(),
     appId,
-    appName,
+    appName: sanitizeForLog(appName).slice(0, 60),
     event,
     status,
     phone: phone ? maskPhone(phone) : '',
-    senderLabel: String(senderLabel || '').slice(0, 40),
-    detail: String(detail || '').slice(0, 140),
+    senderLabel: sanitizeForLog(senderLabel).slice(0, 40),
+    detail: sanitizeForLog(detail).slice(0, 180),
   };
   db.logs.unshift(entry);
   if (db.logs.length > MAX_LOGS) {

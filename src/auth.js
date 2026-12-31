@@ -6,8 +6,12 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
-const SECRET_PATH = path.join(DATA_DIR, '.jwt-secret');
+function getDataDir() {
+  return process.env.OPENWA_DATA_DIR ? path.resolve(process.env.OPENWA_DATA_DIR) : path.join(ROOT_DIR, 'data');
+}
+function getSecretPath() {
+  return path.join(getDataDir(), '.jwt-secret');
+}
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
@@ -29,15 +33,17 @@ function loadOrCreateJwtSecret() {
     return process.env.JWT_SECRET;
   }
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    const dataDir = getDataDir();
+    const secretPath = getSecretPath();
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
     }
-    if (fs.existsSync(SECRET_PATH)) {
-      const saved = fs.readFileSync(SECRET_PATH, 'utf8').trim();
+    if (fs.existsSync(secretPath)) {
+      const saved = fs.readFileSync(secretPath, 'utf8').trim();
       if (saved.length >= 32) return saved;
     }
     const generated = crypto.randomBytes(48).toString('base64url');
-    fs.writeFileSync(SECRET_PATH, generated, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
     return generated;
   } catch {
     return crypto.randomBytes(48).toString('base64url');
@@ -263,7 +269,7 @@ export function corsMiddleware(req, res, next) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);

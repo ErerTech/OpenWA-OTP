@@ -85,20 +85,28 @@ const DEFAULT_SETTINGS: GatewaySettings = {
   ipAllowlistEnabled: false,
   ipAllowlist: [],
   spintaxEnabled: true,
+  composingPresence: true,
   recipientCooldownSeconds: 60,
-  minDelayMs: 2500,
-  maxDelayMs: 7500,
-  maxPerHour: 30,
+  maxOtpsPerPhonePerHour: 5,
+  minDelayMs: 1500,
+  maxDelayMs: 4000,
+  maxPerHour: 25,
   dailyCap: 150,
+  circuitBreakerThreshold: 3,
+  cooldownMinutes: 15,
 };
 
 const EMPTY_POOL: SenderPoolSnapshot = {
   provider: 'baileys',
   ready: false,
   activeCount: 0,
+  connectedSenders: 0,
   cooldownCount: 0,
+  unhealthyCount: 0,
   bannedCount: 0,
   totalCount: 0,
+  queueDepth: 0,
+  metaConfigured: false,
   rotationMode: 'lru-round-robin',
   senders: [],
 };
@@ -139,7 +147,10 @@ export default function App() {
     activeCount: 0,
     totalCount: 0,
     cooldownCount: 0,
+    unhealthyCount: 0,
     bannedCount: 0,
+    queueDepth: 0,
+    metaConfigured: false,
     rotationMode: 'lru-round-robin',
   });
   const [pool, setPool] = useState<SenderPoolSnapshot>(EMPTY_POOL);
