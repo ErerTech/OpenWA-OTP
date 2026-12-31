@@ -22,8 +22,28 @@ function enqueueFileOp(filePath, fn) {
   return next;
 }
 
-function fixFileName(file) {
-  return String(file || '').replace(/\//g, '__').replace(/:/g, '-');
+export function fixFileName(file) {
+  const cleaned = String(file || '')
+    .replace(/\0/g, '')
+    .replace(/\\/g, '__')
+    .replace(/\//g, '__')
+    .replace(/:/g, '-')
+    .replace(/\.\.+/g, '_')
+    .replace(/[^\w.-]/g, '_')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    throw new Error('Invalid auth state file name.');
+  }
+  return cleaned;
+}
+
+export function assertWithinDir(folder, filePath) {
+  const resolvedFolder = path.resolve(folder);
+  const resolvedTarget = path.resolve(filePath);
+  if (!resolvedTarget.startsWith(resolvedFolder + path.sep)) {
+    throw new Error('Path traversal attempt blocked in auth state.');
+  }
+  return resolvedTarget;
 }
 
 export function writeAtomicJsonFileSync(filePath, value, { mode = 0o600 } = {}) {
@@ -132,17 +152,17 @@ export async function useAtomicFileAuthState(folder) {
   await fsp.mkdir(folder, { recursive: true });
 
   const writeData = async (data, file) => {
-    const filePath = path.join(folder, fixFileName(file));
+    const filePath = assertWithinDir(folder, path.join(folder, fixFileName(file)));
     await writeAtomicJsonFile(filePath, data);
   };
 
   const readData = async (file) => {
-    const filePath = path.join(folder, fixFileName(file));
+    const filePath = assertWithinDir(folder, path.join(folder, fixFileName(file)));
     return readAtomicJsonFile(filePath);
   };
 
   const removeData = async (file) => {
-    const filePath = path.join(folder, fixFileName(file));
+    const filePath = assertWithinDir(folder, path.join(folder, fixFileName(file)));
     await removeAtomicJsonFile(filePath);
   };
 

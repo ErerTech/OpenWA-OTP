@@ -4,9 +4,12 @@ import path from 'node:path';
 import { DEFAULT_TEMPLATE, getDataDir, getDbOtpState, persistDbOtpState } from './store.js';
 
 const HOUR_MS = 60 * 60 * 1000;
+const LAST_USED_IN_FLIGHT_TTL_MS = 60 * 1000;
 
 let cachedPepper = null;
 let cachedPepperDir = null;
+// In-flight per-phone send reservations prevent concurrent race bypasses of cooldown & hourly caps
+const inFlightReservations = new Map();
 
 function getOtpPepper() {
   if (process.env.OTP_PEPPER && process.env.OTP_PEPPER.length >= 16) {
@@ -149,6 +152,7 @@ setInterval(pruneExpiredState, 60_000).unref();
 export function resetOtpStateForTests() {
   cachedPepper = null;
   cachedPepperDir = null;
+  inFlightReservations.clear();
   const state = getDbOtpState();
   for (const k of Object.keys(state.otps)) delete state.otps[k];
   for (const k of Object.keys(state.idempotency)) delete state.idempotency[k];
@@ -158,8 +162,24 @@ export function resetOtpStateForTests() {
 
 export function normalizePhone(raw) {
   if (typeof raw !== 'string') return '';
-  const digits = raw.replace(/\D/g, '');
-  if (digits.length === 10) return `91${digits}`;
+  let digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  // Normalize 00-prefixed international dialing (e.g. 00251911223344 -> 251911223344)
+  if (digits.startsWith('00') && digits.length >= 12) {
+    digits = digits.slice(2);
+  }
+  const defaultCc = (process.env.DEFAULT_COUNTRY_CODE || '').replace(/\D/g, '');
+  if (defaultCc) {
+    if (digits.length === 10 && digits.startsWith('0')) {
+      return `${defaultCc}${digits.slice(1)}`;
+    }
+    if (digits.length === 9 && !digits.startsWith('0')) {
+      return `${defaultCc}${digits}`;
+    }
+    if (digits.length === 10 && !digits.startsWith('0') && defaultCc === '91') {
+      return `${defaultCc}${digits}`;
+    }
+  }
   return digits;
 }
 
@@ -243,6 +263,85 @@ export function renderOtpMessage({
     .replaceAll('{{expiry}}', String(expiryMinutes));
 }
 
+function pruneInFlightForPhone(phone) {
+  const now = Date.now();
+  const list = inFlightReservations.get(phone);
+  if (!list) return [];
+  const active = list.filter((entry) => now - entry.ts < LAST_USED_IN_FLIGHT_TTL_MS);
+  if (active.length === 0) {
+    inFlightReservations.delete(phone);
+  } else if (active.length !== list.length) {
+    inFlightReservations.set(phone, active);
+  }
+  return active;
+}
+
+export function reserveRecipientSendSlot(phone, { cooldownSeconds = 60, maxPerHour = 5 } = {}) {
+  const now = Date.now();
+  const state = getDbOtpState();
+  const rawHistory = Array.isArray(state.recipientHistory[phone]) ? state.recipientHistory[phone] : [];
+  const recentHour = rawHistory.filter((ts) => now - ts < HOUR_MS).sort((a, b) => a - b);
+
+  if (recentHour.length !== rawHistory.length) {
+    if (recentHour.length === 0) {
+      delete state.recipientHistory[phone];
+    } else {
+      state.recipientHistory[phone] = recentHour;
+    }
+    persistDbOtpState();
+  }
+
+  const inFlight = pruneInFlightForPhone(phone);
+  const effectiveTimestamps = [...recentHour, ...inFlight.map((e) => e.ts)].sort((a, b) => a - b);
+
+  if (cooldownSeconds > 0 && effectiveTimestamps.length > 0) {
+    const lastTs = effectiveTimestamps[effectiveTimestamps.length - 1];
+    const cooldownUntil = lastTs + cooldownSeconds * 1000;
+    if (cooldownUntil > now) {
+      const retryAfter = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+      return {
+        limited: true,
+        reason: 'cooldown',
+        retryAfter,
+        message: `Please wait ${retryAfter}s before requesting another OTP for this number.`,
+      };
+    }
+  }
+
+  if (maxPerHour > 0 && effectiveTimestamps.length >= maxPerHour) {
+    const oldestTs = effectiveTimestamps[0];
+    const retryAfter = Math.max(1, Math.ceil((oldestTs + HOUR_MS - now) / 1000));
+    return {
+      limited: true,
+      reason: 'hourly_limit',
+      retryAfter,
+      message: `Hourly OTP limit reached for this number. Retry in ${retryAfter}s.`,
+    };
+  }
+
+  const token = crypto.randomUUID();
+  const nextList = [...inFlight, { token, ts: now }];
+  inFlightReservations.set(phone, nextList);
+  return { limited: false, reason: null, retryAfter: 0, message: null, token };
+}
+
+export function commitRecipientSendSlot(phone, token, cooldownSeconds = 60) {
+  releaseRecipientSendSlot(phone, token);
+  recordRecipientSend(phone, cooldownSeconds);
+}
+
+export function releaseRecipientSendSlot(phone, token) {
+  if (!token) return;
+  const list = inFlightReservations.get(phone);
+  if (!list) return;
+  const remaining = list.filter((entry) => entry.token !== token);
+  if (remaining.length === 0) {
+    inFlightReservations.delete(phone);
+  } else {
+    inFlightReservations.set(phone, remaining);
+  }
+}
+
 export function checkRecipientRateLimits(phone, { cooldownSeconds = 60, maxPerHour = 5 } = {}) {
   const now = Date.now();
   const state = getDbOtpState();
@@ -258,9 +357,12 @@ export function checkRecipientRateLimits(phone, { cooldownSeconds = 60, maxPerHo
     persistDbOtpState();
   }
 
+  const inFlight = pruneInFlightForPhone(phone);
+  const effectiveTimestamps = [...recentHour, ...inFlight.map((e) => e.ts)].sort((a, b) => a - b);
+
   // 1. Check short per-phone resend cooldown (default 60s)
-  if (cooldownSeconds > 0 && recentHour.length > 0) {
-    const lastSentAt = recentHour[recentHour.length - 1];
+  if (cooldownSeconds > 0 && effectiveTimestamps.length > 0) {
+    const lastSentAt = effectiveTimestamps[effectiveTimestamps.length - 1];
     const cooldownUntil = lastSentAt + cooldownSeconds * 1000;
     if (cooldownUntil > now) {
       const retryAfter = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
@@ -274,8 +376,8 @@ export function checkRecipientRateLimits(phone, { cooldownSeconds = 60, maxPerHo
   }
 
   // 2. Check rolling hourly cap per phone (default 5/hour)
-  if (maxPerHour > 0 && recentHour.length >= maxPerHour) {
-    const oldestInWindow = recentHour[0];
+  if (maxPerHour > 0 && effectiveTimestamps.length >= maxPerHour) {
+    const oldestInWindow = effectiveTimestamps[0];
     const retryAfter = Math.max(1, Math.ceil((oldestInWindow + HOUR_MS - now) / 1000));
     return {
       limited: true,

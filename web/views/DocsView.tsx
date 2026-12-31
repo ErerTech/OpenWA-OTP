@@ -169,7 +169,7 @@ export function DocsView({ apps, baseUrl, onCopied }: DocsViewProps) {
     {
       ok: true,
       app: slug,
-      message: 'OTP sent to +919876543210 on WhatsApp.',
+      message: 'OTP sent to +91****210 on WhatsApp.',
       expiresIn: 300,
       messageId: '3EB0A1B2C3D4...',
     },
@@ -189,11 +189,13 @@ export function DocsView({ apps, baseUrl, onCopied }: DocsViewProps) {
   );
 
   const statusCodes = [
-    { code: '200', meaning: 'Success — OTP sent or verified' },
+    { code: '200', meaning: 'Success — OTP sent (or Idempotency-Key replayed) or verified' },
     { code: '400', meaning: 'Invalid phone number, expired OTP, or wrong OTP' },
     { code: '401', meaning: 'Missing, invalid, or wrong-app API key' },
-    { code: '429', meaning: 'Rate limit reached or max 5 attempts exceeded' },
-    { code: '502', meaning: 'WhatsApp sender offline or delivery error' },
+    { code: '404', meaning: 'Phone number not registered on WhatsApp (error: "not_on_whatsapp")' },
+    { code: '409', meaning: 'Idempotency-Key reused for a different phone number' },
+    { code: '429', meaning: 'Cooldown, hourly cap, rate limit, or max 5 attempts exceeded (Retry-After header)' },
+    { code: '502/503', meaning: 'WhatsApp sender offline, queue full, or delivery error' },
   ];
 
   return (
@@ -345,10 +347,18 @@ export function DocsView({ apps, baseUrl, onCopied }: DocsViewProps) {
           </div>
           <div className="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-center sm:justify-between">
             <span className="break-all font-mono text-[12.5px] font-medium text-zinc-900">
+              GET /health/ready
+            </span>
+            <span className="text-[12.5px] text-zinc-500">
+              Readiness probe (200 when a delivery path is ready, 503 otherwise)
+            </span>
+          </div>
+          <div className="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <span className="break-all font-mono text-[12.5px] font-medium text-zinc-900">
               GET /health
             </span>
             <span className="text-[12.5px] text-zinc-500">
-              Public health check for Render / uptime monitors
+              Public liveness check for uptime monitors
             </span>
           </div>
         </div>

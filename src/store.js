@@ -686,14 +686,25 @@ export function getAppBySlug(slug) {
   return db.apps.find((a) => a.slug === normalized) || null;
 }
 
+const LAST_USED_FLUSH_INTERVAL_MS = 60_000;
+
+function maybeFlushLastUsed(app, keyEntry) {
+  const nowMs = Date.now();
+  const prevMs = keyEntry.lastUsedAt ? Date.parse(keyEntry.lastUsedAt) : 0;
+  if (!Number.isFinite(prevMs) || nowMs - prevMs >= LAST_USED_FLUSH_INTERVAL_MS) {
+    keyEntry.lastUsedAt = new Date(nowMs).toISOString();
+    app.lastUsedAt = keyEntry.lastUsedAt;
+    saveDb();
+  }
+}
+
 export function verifyAppApiKey(app, providedKey) {
   if (!app || !providedKey) return null;
   const keys = normalizeAppApiKeys(app);
   for (const k of keys) {
     if (verifyApiKeyHash(providedKey, k.keyHash)) {
-      k.lastUsedAt = new Date().toISOString();
       app.apiKeys = keys;
-      saveDb();
+      maybeFlushLastUsed(app, k);
       return sanitizeApiKeyMeta(k);
     }
   }
@@ -706,9 +717,8 @@ export function findAppByApiKey(apiKey) {
     const keys = normalizeAppApiKeys(app);
     for (const k of keys) {
       if (verifyApiKeyHash(apiKey, k.keyHash)) {
-        k.lastUsedAt = new Date().toISOString();
         app.apiKeys = keys;
-        saveDb();
+        maybeFlushLastUsed(app, k);
         return app;
       }
     }

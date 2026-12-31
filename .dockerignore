@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+auth_info/
+.env
+.env.*
+!.env.example
+.git/
+tests/
+assets/
+*.log

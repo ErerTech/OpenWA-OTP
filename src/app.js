@@ -1,5 +1,6 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -48,8 +49,9 @@ import {
   renderOtpMessage,
   saveOtp,
   verifyOtp,
-  checkRecipientRateLimits,
-  recordRecipientSend,
+  reserveRecipientSendSlot,
+  commitRecipientSendSlot,
+  releaseRecipientSendSlot,
   getIdempotentSend,
   saveIdempotentSend,
 } from './otp.js';
@@ -147,19 +149,19 @@ async function handleSendOtpForApp(
     }
   }
 
-  // 2. Enforce 60s per-phone cooldown + rolling hourly cap
+  // 2. Atomically reserve per-phone cooldown + rolling hourly slot (prevents concurrent race bypass)
   const settings = getSettings();
-  const rateCheck = checkRecipientRateLimits(phone, {
+  const reservation = reserveRecipientSendSlot(phone, {
     cooldownSeconds: settings.recipientCooldownSeconds,
     maxPerHour: settings.maxOtpsPerPhonePerHour,
   });
-  if (rateCheck.limited) {
-    res.setHeader('Retry-After', String(rateCheck.retryAfter));
+  if (reservation.limited) {
+    res.setHeader('Retry-After', String(reservation.retryAfter));
     return res.status(429).json({
       ok: false,
-      error: rateCheck.message,
-      reason: rateCheck.reason,
-      retryAfter: rateCheck.retryAfter,
+      error: reservation.message,
+      reason: reservation.reason,
+      retryAfter: reservation.retryAfter,
     });
   }
 
@@ -177,7 +179,7 @@ async function handleSendOtpForApp(
   try {
     const result = await sendWhatsAppMessage({ to: phone, text, otp });
     saveOtp(targetApp.id, phone, otp, targetApp.otpTtlSeconds);
-    recordRecipientSend(phone, settings.recipientCooldownSeconds);
+    commitRecipientSendSlot(phone, reservation.token, settings.recipientCooldownSeconds);
     recordAppStat(targetApp.id, 'sent');
     addLog({
       appId: targetApp.id,
@@ -205,6 +207,7 @@ async function handleSendOtpForApp(
 
     return res.json(payload);
   } catch (err) {
+    releaseRecipientSendSlot(phone, reservation.token);
     if (err?.code === 'not_on_whatsapp') {
       recordAppStat(targetApp.id, 'failed');
       addLog({
@@ -284,14 +287,25 @@ function handleVerifyOtpForApp(targetApp, rawPhone, rawOtp, res) {
   });
 }
 
+function parseTrustProxySetting() {
+  const raw = String(process.env.TRUST_PROXY || '').trim().toLowerCase();
+  if (!raw || raw === 'false' || raw === '0') return false;
+  if (raw === 'true') return true;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return process.env.TRUST_PROXY.trim();
+}
+
 export function createApp() {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', parseTrustProxySetting());
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
   app.use(corsMiddleware);
   app.use(express.json({ limit: '128kb' }));
-  app.use(express.static(DIST_DIR));
+  const disableWebUi = process.env.DISABLE_WEB_UI === 'true';
+  if (!disableWebUi) {
+    app.use(express.static(DIST_DIR, { dotfiles: 'deny' }));
+  }
 
   // Rate limiters
   const loginLimiter = rateLimit({
@@ -358,15 +372,13 @@ export function createApp() {
   });
 
   app.post('/api/admin/auth/login', loginLimiter, (req, res) => {
-    if (isProductionMissingPassword()) {
+    if (isProductionMissingPassword() || !isAdminPasswordConfigured()) {
       return res.status(503).json({
         ok: false,
-        error: 'Server misconfigured: ADMIN_PASSWORD must be configured in production.',
+        authRequired: true,
+        productionMissingPassword: true,
+        error: 'Server misconfigured: ADMIN_PASSWORD must be configured.',
       });
-    }
-
-    if (!isAdminPasswordConfigured()) {
-      return res.json({ ok: true, required: false, authenticated: true });
     }
 
     const clientIp = normalizeClientIp(req.ip || req.socket?.remoteAddress);
@@ -729,9 +741,19 @@ export function createApp() {
     res.status(404).json({ ok: false, error: 'API route not found.' });
   });
 
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(DIST_DIR, 'index.html'));
-  });
+  if (disableWebUi) {
+    app.use((_req, res) => {
+      res.status(404).json({ ok: false, error: 'Not found.' });
+    });
+  } else {
+    const indexHtmlPath = path.join(DIST_DIR, 'index.html');
+    app.get('*', (_req, res) => {
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(404).json({ ok: false, error: 'Web UI build not found.' });
+      }
+      return res.sendFile(indexHtmlPath);
+    });
+  }
 
   return app;
 }

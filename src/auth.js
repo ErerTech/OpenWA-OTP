@@ -6,35 +6,69 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+
 function getDataDir() {
-  return process.env.OPENWA_DATA_DIR ? path.resolve(process.env.OPENWA_DATA_DIR) : path.join(ROOT_DIR, 'data');
+  return process.env.OPENWA_DATA_DIR
+    ? path.resolve(process.env.OPENWA_DATA_DIR)
+    : path.join(ROOT_DIR, 'data');
 }
+
 function getSecretPath() {
   return path.join(getDataDir(), '.jwt-secret');
 }
 
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+function isProduction() {
+  return process.env.NODE_ENV === 'production';
+}
+
+export function getAdminPassword() {
+  return process.env.ADMIN_PASSWORD || '';
+}
+
+export function getMinAdminPasswordLength() {
+  return isProduction() ? 12 : 1;
+}
+
 const SESSION_COOKIE_NAME = 'openwa_session';
 const TOKEN_TTL_SECONDS = Math.max(300, Number(process.env.ADMIN_SESSION_TTL_SECONDS || 60 * 60 * 12));
 
 // In-memory revoked token IDs (cleaned periodically)
 const revokedJtis = new Map();
+const MAX_REVOKED_JTIS = 10_000;
+
+// Brute-force tracking (pruned & bounded)
+const failedLogins = new Map();
+const MAX_FAILED_LOGIN_ENTRIES = 5_000;
+const MAX_FAILED_BEFORE_LOCK = 6;
+const LOCK_DURATION_MS = 15 * 60 * 1000;
 
 setInterval(() => {
-  const now = Math.floor(Date.now() / 1000);
+  const nowSec = Math.floor(Date.now() / 1000);
   for (const [jti, exp] of revokedJtis.entries()) {
-    if (exp <= now) revokedJtis.delete(jti);
+    if (exp <= nowSec) revokedJtis.delete(jti);
+  }
+  const nowMs = Date.now();
+  for (const [ip, rec] of failedLogins.entries()) {
+    const expiredLock = rec.lockedUntil && nowMs >= rec.lockedUntil;
+    const staleEntry = !rec.lockedUntil && rec.lastAttemptAt && nowMs - rec.lastAttemptAt > LOCK_DURATION_MS;
+    if (expiredLock || staleEntry) {
+      failedLogins.delete(ip);
+    }
   }
 }, 60_000).unref();
 
 function loadOrCreateJwtSecret() {
-  if (process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 16) {
-    return process.env.JWT_SECRET;
+  const envSecret = (process.env.JWT_SECRET || '').trim();
+  if (envSecret.length >= 32) {
+    return envSecret;
   }
+  if (envSecret.length > 0 && envSecret.length < 32 && isProduction()) {
+    throw new Error('FATAL: JWT_SECRET must be at least 32 characters in production.');
+  }
+
+  const dataDir = getDataDir();
+  const secretPath = getSecretPath();
   try {
-    const dataDir = getDataDir();
-    const secretPath = getSecretPath();
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
@@ -45,7 +79,12 @@ function loadOrCreateJwtSecret() {
     const generated = crypto.randomBytes(48).toString('base64url');
     fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
     return generated;
-  } catch {
+  } catch (err) {
+    if (isProduction()) {
+      throw new Error(
+        `FATAL: Cannot persist JWT secret at ${secretPath} and JWT_SECRET env var (>=32 chars) is unset: ${err?.message || err}`
+      );
+    }
     return crypto.randomBytes(48).toString('base64url');
   }
 }
@@ -73,18 +112,17 @@ export function safeCompare(a, b) {
 }
 
 export function isAdminPasswordConfigured() {
-  return ADMIN_PASSWORD.length > 0;
+  return getAdminPassword().length >= getMinAdminPasswordLength();
 }
 
 export function isProductionMissingPassword() {
-  // Admin login is now strictly opt-in: empty ADMIN_PASSWORD opens the dashboard directly.
-  return false;
+  return isProduction() && getAdminPassword().length < 12;
 }
 
 export function verifyAdminPassword(candidate) {
   if (!isAdminPasswordConfigured()) return false;
   if (typeof candidate !== 'string' || !candidate) return false;
-  return safeCompare(candidate, ADMIN_PASSWORD);
+  return safeCompare(candidate, getAdminPassword());
 }
 
 export function signAdminToken() {
@@ -137,6 +175,10 @@ export function verifyAdminToken(token) {
 export function revokeAdminToken(token) {
   const claims = verifyAdminToken(token);
   if (claims?.jti && claims?.exp) {
+    if (revokedJtis.size >= MAX_REVOKED_JTIS) {
+      const oldest = revokedJtis.keys().next().value;
+      if (oldest) revokedJtis.delete(oldest);
+    }
     revokedJtis.set(claims.jti, claims.exp);
   }
 }
@@ -148,9 +190,12 @@ export function parseCookies(cookieHeader) {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
     const key = part.slice(0, eq).trim();
-    const value = part.slice(eq + 1).trim();
-    if (key) {
-      cookies[key] = decodeURIComponent(value);
+    const rawValue = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawValue);
+    } catch {
+      // Ignore malformed percent-encoding instead of throwing URIError
     }
   }
   return cookies;
@@ -167,7 +212,7 @@ export function extractAdminToken(req) {
 }
 
 export function setSessionCookie(res, token, maxAgeMs) {
-  const secure = IS_PRODUCTION || res.req?.secure ? '; Secure' : '';
+  const secure = isProduction() || res.req?.secure ? '; Secure' : '';
   const maxAge = Math.floor(maxAgeMs / 1000);
   res.setHeader(
     'Set-Cookie',
@@ -176,18 +221,19 @@ export function setSessionCookie(res, token, maxAgeMs) {
 }
 
 export function clearSessionCookie(res) {
+  const secure = isProduction() || res.req?.secure ? '; Secure' : '';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
   );
 }
 
 export function getAuthStatusForRequest(req) {
   if (!isAdminPasswordConfigured()) {
     return {
-      required: false,
-      authenticated: true,
-      productionMissingPassword: false,
+      required: true,
+      authenticated: false,
+      productionMissingPassword: true,
     };
   }
   const token = extractAdminToken(req);
@@ -200,9 +246,14 @@ export function getAuthStatusForRequest(req) {
 }
 
 export function requireAdminAuth(req, res, next) {
-  // When ADMIN_PASSWORD is not set, allow direct dashboard access for easy setup
+  // Strictly fail closed: never bypass admin auth when ADMIN_PASSWORD is unset
   if (!isAdminPasswordConfigured()) {
-    return next();
+    return res.status(503).json({
+      ok: false,
+      authRequired: true,
+      productionMissingPassword: true,
+      error: 'Server misconfigured: ADMIN_PASSWORD must be configured.',
+    });
   }
 
   const token = extractAdminToken(req);
@@ -219,11 +270,6 @@ export function requireAdminAuth(req, res, next) {
   });
 }
 
-// Brute-force tracking (in addition to express-rate-limit)
-const failedLogins = new Map();
-const MAX_FAILED_BEFORE_LOCK = 6;
-const LOCK_DURATION_MS = 15 * 60 * 1000;
-
 export function checkLoginLockout(ip) {
   const rec = failedLogins.get(ip);
   if (!rec) return { locked: false };
@@ -238,10 +284,16 @@ export function checkLoginLockout(ip) {
 }
 
 export function recordFailedLogin(ip) {
-  const rec = failedLogins.get(ip) || { count: 0, lockedUntil: null };
+  const now = Date.now();
+  if (!failedLogins.has(ip) && failedLogins.size >= MAX_FAILED_LOGIN_ENTRIES) {
+    const oldestKey = failedLogins.keys().next().value;
+    if (oldestKey) failedLogins.delete(oldestKey);
+  }
+  const rec = failedLogins.get(ip) || { count: 0, lockedUntil: null, lastAttemptAt: now };
   rec.count += 1;
+  rec.lastAttemptAt = now;
   if (rec.count >= MAX_FAILED_BEFORE_LOCK) {
-    rec.lockedUntil = Date.now() + LOCK_DURATION_MS;
+    rec.lockedUntil = now + LOCK_DURATION_MS;
   }
   failedLogins.set(ip, rec);
   return rec;
@@ -251,19 +303,42 @@ export function clearFailedLogins(ip) {
   failedLogins.delete(ip);
 }
 
-// Strict CORS middleware driven by ALLOWED_ORIGINS env var
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
-  .split(',')
-  .map((o) => o.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
+// Strict CORS allowlist driven by ALLOWED_ORIGINS env var (rejects wildcards)
+function parseValidOrigin(raw) {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === '*') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedOrigins() {
+  return (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(parseValidOrigin)
+    .filter(Boolean);
+}
+
+function getPublicBaseOrigin() {
+  return parseValidOrigin(process.env.PUBLIC_BASE_URL || '');
+}
 
 export function corsMiddleware(req, res, next) {
-  const origin = (req.get('origin') || '').replace(/\/+$/, '');
-  if (!origin) return next();
+  const origin = parseValidOrigin(req.get('origin') || '');
+  const rawOrigin = (req.get('origin') || '').trim();
+  if (!rawOrigin) return next();
+  if (!origin) {
+    return res.status(403).json({ ok: false, error: 'CORS origin not allowed.' });
+  }
 
-  const requestHostOrigin = `${req.protocol}://${req.get('host')}`;
+  const publicOrigin = getPublicBaseOrigin();
+  const requestHostOrigin = publicOrigin || `${req.protocol}://${req.get('host')}`;
   const isSameOrigin = origin === requestHostOrigin;
-  const isExplicitlyAllowed = ALLOWED_ORIGINS.includes(origin);
+  const isExplicitlyAllowed = getAllowedOrigins().includes(origin);
 
   if (isSameOrigin || isExplicitlyAllowed) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -335,5 +410,9 @@ export function securityHeadersMiddleware(_req, res, next) {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
   next();
 }

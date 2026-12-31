@@ -570,3 +570,106 @@ test('atomic auth state persists creds and recovers cleanly from .bak when prima
   assert.equal(Buffer.isBuffer(readBack.secret), true);
   assert.equal(readBack.secret.toString('utf8'), 'hello-baileys');
 });
+
+test('admin routes strictly fail closed: 503 when ADMIN_PASSWORD unset, 401 without JWT, 200 with valid login JWT', async () => {
+  const prevPass = process.env.ADMIN_PASSWORD;
+  try {
+    delete process.env.ADMIN_PASSWORD;
+    const noPassRes = await fetch(`${baseUrl}/api/admin/overview`);
+    assert.equal(noPassRes.status, 503);
+
+    const statusUnset = await (await fetch(`${baseUrl}/api/admin/auth/status`)).json();
+    assert.equal(statusUnset.required, true);
+    assert.equal(statusUnset.authenticated, false);
+    assert.equal(statusUnset.productionMissingPassword, true);
+
+    const loginUnset = await postJson('/api/admin/auth/login', { password: 'anything' });
+    assert.equal(loginUnset.status, 503);
+
+    process.env.ADMIN_PASSWORD = 'StrongTestPassword#2026';
+    const noJwtRes = await fetch(`${baseUrl}/api/admin/overview`);
+    assert.equal(noJwtRes.status, 401);
+
+    const badCookieRes = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Cookie: 'openwa_session=%E0%A4%A; broken=%ZZ' },
+    });
+    assert.equal(badCookieRes.status, 401);
+
+    const loginOk = await postJson('/api/admin/auth/login', {
+      password: 'StrongTestPassword#2026',
+    });
+    assert.equal(loginOk.status, 200);
+    assert.equal(loginOk.json.authenticated, true);
+    assert.ok(loginOk.json.token);
+
+    const authedRes = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${loginOk.json.token}` },
+    });
+    assert.equal(authedRes.status, 200);
+  } finally {
+    if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevPass;
+  }
+});
+
+test('concurrent send-otp requests for the same phone only send once (atomic reservation blocks race)', async () => {
+  let sendCount = 0;
+  registerMockSenderForTests({
+    id: 'sender_race',
+    label: 'Race SIM',
+    sock: {
+      onWhatsApp: async () => [{ exists: true }],
+      sendMessage: async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        sendCount += 1;
+        return { key: { id: `race-${sendCount}` } };
+      },
+    },
+  });
+
+  const [r1, r2, r3] = await Promise.all([
+    postJson('/api/v1/apps/ethbids/send-otp', { phone: '251988776655' }, { 'x-api-key': apiKey }),
+    postJson('/api/v1/apps/ethbids/send-otp', { phone: '00251988776655' }, { 'x-api-key': apiKey }),
+    postJson('/api/v1/apps/ethbids/send-otp', { phone: '+251988776655' }, { 'x-api-key': apiKey }),
+  ]);
+
+  const statuses = [r1.status, r2.status, r3.status].sort();
+  assert.deepEqual(statuses, [200, 429, 429]);
+  assert.equal(sendCount, 1);
+});
+
+test('atomic auth state rejects path traversal filenames and normalizePhone handles 00-prefix without mangling', async () => {
+  const { normalizePhone } = await import('../src/otp.js');
+  const { fixFileName, assertWithinDir } = await import('../src/atomic-auth-state.js');
+
+  assert.equal(normalizePhone('00251911223344'), '251911223344');
+  assert.equal(normalizePhone('+251911223344'), '251911223344');
+  assert.equal(normalizePhone('0911223344'), '0911223344');
+
+  const safe = fixFileName('..\\..\\etc\\passwd');
+  assert.equal(safe.includes('..'), false);
+  assert.equal(safe.includes('\\'), false);
+  assert.equal(safe.includes('/'), false);
+
+  assert.throws(() => assertWithinDir(TMP_DIR, path.join(TMP_DIR, '..', 'outside.json')));
+});
+
+test('DISABLE_WEB_UI=true returns 404 for root path while keeping health endpoints active', async () => {
+  const prevDisable = process.env.DISABLE_WEB_UI;
+  process.env.DISABLE_WEB_UI = 'true';
+  const apiOnlyApp = createApp();
+  const apiOnlyServer = await new Promise((resolve) => {
+    const s = apiOnlyApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const port = apiOnlyServer.address().port;
+    const rootRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(rootRes.status, 404);
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+  } finally {
+    await new Promise((resolve) => apiOnlyServer.close(resolve));
+    if (prevDisable === undefined) delete process.env.DISABLE_WEB_UI;
+    else process.env.DISABLE_WEB_UI = prevDisable;
+  }
+});

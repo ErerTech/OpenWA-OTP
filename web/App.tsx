@@ -16,7 +16,7 @@ import { AppEditorModal } from './components/AppEditorModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ManageKeysModal } from './components/ManageKeysModal';
 import { Toast } from './components/Toast';
-import { ApiError, apiRequest, setAdminToken } from './lib/api';
+import { ApiError, apiRequest } from './lib/api';
 import { TEMPLATE_PRESETS, cn } from './lib/utils';
 import { AppsView } from './views/AppsView';
 import { DocsView } from './views/DocsView';
@@ -130,8 +130,9 @@ interface ConfirmState {
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
-  const [authRequired, setAuthRequired] = useState(false);
+  const [authRequired, setAuthRequired] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
+  const [missingPasswordConfig, setMissingPasswordConfig] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
@@ -228,32 +229,33 @@ export default function App() {
     [showToast]
   );
 
-  // Initial check: opens directly unless user explicitly set ADMIN_PASSWORD in .env
+  // Initial auth check: strictly fail closed on error or missing ADMIN_PASSWORD
   useEffect(() => {
     (async () => {
       try {
         const status = await apiRequest<AuthStatusResponse>('/api/admin/auth/status');
-        setAuthRequired(status.required);
-        setAuthenticated(status.authenticated);
-        if (status.authenticated) {
+        setAuthRequired(true);
+        setMissingPasswordConfig(Boolean(status.productionMissingPassword));
+        setAuthenticated(Boolean(status.authenticated) && !status.productionMissingPassword);
+        if (status.authenticated && !status.productionMissingPassword) {
           await loadOverview();
         }
       } catch {
-        setAuthenticated(true);
-        await loadOverview();
+        setAuthRequired(true);
+        setAuthenticated(false);
       } finally {
         setAuthChecking(false);
       }
     })();
   }, [loadOverview]);
 
+  const hasPendingPairing = pool.senders.some(
+    (s) => s.status === 'awaiting_code' || s.status === 'connecting'
+  );
+
   // Poll senders only while one is waiting for pairing code or connecting
   useEffect(() => {
-    if (!authenticated) return;
-    const shouldPoll = pool.senders.some(
-      (s) => s.status === 'awaiting_code' || s.status === 'connecting'
-    );
-    if (!shouldPoll) return;
+    if (!authenticated || !hasPendingPairing) return;
 
     const timer = window.setInterval(async () => {
       try {
@@ -262,11 +264,9 @@ export default function App() {
           pool: SenderPoolSnapshot;
           whatsapp: WhatsAppStatus;
         }>('/api/admin/senders');
-        const prevActive = pool.activeCount;
         setPool(res.pool);
         setWhatsapp(res.whatsapp);
-        if (res.pool.activeCount > prevActive) {
-          showToast('WhatsApp connected');
+        if (res.pool.activeCount > 0) {
           loadOverview(true);
         }
       } catch {
@@ -275,19 +275,19 @@ export default function App() {
     }, 2500);
 
     return () => window.clearInterval(timer);
-  }, [authenticated, pool.senders, pool.activeCount, loadOverview, showToast]);
+  }, [authenticated, hasPendingPairing, loadOverview]);
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setLoginError('');
     setLoginBusy(true);
     try {
-      const res = await apiRequest<{ ok: boolean; token?: string }>('/api/admin/auth/login', {
+      await apiRequest<{ ok: boolean }>('/api/admin/auth/login', {
         method: 'POST',
         body: JSON.stringify({ password: passwordInput }),
       });
-      if (res.token) setAdminToken(res.token);
       setPasswordInput('');
+      setMissingPasswordConfig(false);
       setAuthenticated(true);
       await loadOverview();
     } catch (err) {
@@ -303,7 +303,6 @@ export default function App() {
     } catch {
       // ignore
     }
-    setAdminToken('');
     setAuthenticated(false);
     showToast('Signed out');
   };
@@ -488,8 +487,8 @@ export default function App() {
     );
   }
 
-  // Shown ONLY when user explicitly sets ADMIN_PASSWORD in .env
-  if (!authenticated && authRequired) {
+  // Fail-closed login gate (always required)
+  if (!authenticated) {
     return (
       <div className="grid h-dvh w-full place-items-center bg-[#f8fafc] p-4">
         <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm">
@@ -499,33 +498,43 @@ export default function App() {
             </div>
             <div>
               <h1 className="m-0 text-[18px] font-bold text-zinc-900">OpenWA-OTP</h1>
-              <p className="m-0 text-[12.5px] text-zinc-500">Enter your password to continue</p>
+              <p className="m-0 text-[12.5px] text-zinc-500">
+                {missingPasswordConfig
+                  ? 'ADMIN_PASSWORD is not configured'
+                  : 'Enter your password to continue'}
+              </p>
             </div>
           </div>
 
-          <form onSubmit={handleLogin} className="mt-5 flex flex-col gap-3">
-            <input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={passwordInput}
-              onChange={(e) => setPasswordInput(e.target.value)}
-              placeholder="Admin password"
-              className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600"
-            />
-            <button
-              type="submit"
-              disabled={loginBusy}
-              className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-55"
-            >
-              {loginBusy ? 'Signing in…' : 'Open Dashboard'}
-            </button>
-            {loginError && (
-              <p className="m-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700">
-                {loginError}
-              </p>
-            )}
-          </form>
+          {missingPasswordConfig ? (
+            <p className="mt-5 m-0 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[13px] text-amber-900">
+              Admin access is locked because <code>ADMIN_PASSWORD</code> is not configured on the server. Set a strong password and restart the service.
+            </p>
+          ) : (
+            <form onSubmit={handleLogin} className="mt-5 flex flex-col gap-3">
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Admin password"
+                className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600"
+              />
+              <button
+                type="submit"
+                disabled={loginBusy}
+                className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-55"
+              >
+                {loginBusy ? 'Signing in…' : 'Open Dashboard'}
+              </button>
+              {loginError && (
+                <p className="m-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700">
+                  {loginError}
+                </p>
+              )}
+            </form>
+          )}
         </div>
         <Toast message={toast} />
       </div>

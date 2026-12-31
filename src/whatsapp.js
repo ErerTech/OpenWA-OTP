@@ -89,8 +89,57 @@ function randomBetween(min, max) {
   return crypto.randomInt(safeMin, safeMax + 1);
 }
 
+const SENDER_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const BAILEYS_VERSION_CACHE_MS = 6 * 60 * 60 * 1000;
+let cachedBaileysVersion = null;
+let cachedBaileysVersionAt = 0;
+
+function getMaxQueueDepth() {
+  const val = Number(process.env.QUEUE_MAX_DEPTH ?? 50);
+  if (!Number.isFinite(val)) return 50;
+  return Math.max(1, Math.min(500, Math.round(val)));
+}
+
+async function getCachedBaileysVersion() {
+  const now = Date.now();
+  if (cachedBaileysVersion && now - cachedBaileysVersionAt < BAILEYS_VERSION_CACHE_MS) {
+    return cachedBaileysVersion;
+  }
+  try {
+    const res = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 10_000)),
+    ]);
+    if (res?.version) {
+      cachedBaileysVersion = res.version;
+      cachedBaileysVersionAt = now;
+      return res.version;
+    }
+  } catch {
+    if (cachedBaileysVersion) return cachedBaileysVersion;
+  }
+  // Fallback tuple if GitHub/WhatsApp version check times out
+  return cachedBaileysVersion || [2, 3000, 1020608496];
+}
+
+function assertValidSenderId(senderId) {
+  const id = String(senderId || '');
+  if (!SENDER_ID_REGEX.test(id)) {
+    const err = new Error('Invalid sender ID format.');
+    err.status = 400;
+    throw err;
+  }
+  return id;
+}
+
 function senderAuthDir(senderId) {
-  return path.join(getAuthRootDir(), senderId);
+  const validId = assertValidSenderId(senderId);
+  const root = path.resolve(getAuthRootDir());
+  const target = path.resolve(root, validId);
+  if (!target.startsWith(root + path.sep)) {
+    throw new Error('Path traversal attempt blocked in sender auth dir.');
+  }
+  return target;
 }
 
 function hasSavedSession(senderId) {
@@ -124,6 +173,7 @@ function getOrCreateRuntime(senderId) {
       pairingRequestedAt: null,
       gen: 0,
       reconnectTimer: null,
+      stableTimer: null,
       retries: 0,
     };
     runtimes.set(senderId, rt);
@@ -138,6 +188,10 @@ function stopRuntimeSocket(senderId) {
     clearTimeout(rt.reconnectTimer);
     rt.reconnectTimer = null;
   }
+  if (rt.stableTimer) {
+    clearTimeout(rt.stableTimer);
+    rt.stableTimer = null;
+  }
   rt.gen += 1;
   rt.ready = false;
   if (rt.sock) {
@@ -148,6 +202,12 @@ function stopRuntimeSocket(senderId) {
       // ignore close errors
     }
     rt.sock = null;
+  }
+}
+
+export function shutdownWhatsApp() {
+  for (const senderId of runtimes.keys()) {
+    stopRuntimeSocket(senderId);
   }
 }
 
@@ -212,7 +272,7 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
   }
 
   const { state: authState, saveCreds } = await useAtomicFileAuthState(dir);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await getCachedBaileysVersion();
 
   if (gen !== rt.gen) return null;
 
@@ -243,11 +303,18 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
 
     if (connection === 'open') {
       rt.ready = true;
-      rt.retries = 0;
       rt.status = 'active';
       rt.pairingCode = null;
       rt.pairingPhone = null;
       rt.pairingRequestedAt = null;
+      // Only reset retry backoff after staying connected for 30s (prevents flapping reconnect storms)
+      if (rt.stableTimer) clearTimeout(rt.stableTimer);
+      rt.stableTimer = setTimeout(() => {
+        if (gen === rt.gen && rt.ready) {
+          rt.retries = 0;
+        }
+      }, 30_000);
+      rt.stableTimer.unref?.();
       const phone = formatJidPhone(nextSock.user?.id);
       const current = getSenderById(senderId);
       updateSenderRecord(senderId, {
@@ -260,7 +327,20 @@ async function createBaileysSocketForSender(senderId, { onQrReady } = {}) {
       });
       console.log(`Sender connected [${senderId}]: ${sanitizeForLog(current?.label || senderId)}`);
     } else if (connection === 'close') {
+      if (rt.stableTimer) {
+        clearTimeout(rt.stableTimer);
+        rt.stableTimer = null;
+      }
       rt.ready = false;
+      try {
+        nextSock.ev?.removeAllListeners?.();
+        nextSock.end?.(undefined);
+      } catch {
+        // ignore close errors
+      }
+      if (rt.sock === nextSock) {
+        rt.sock = null;
+      }
       const code = lastDisconnect?.error?.output?.statusCode;
       const reasonMsg = sanitizeForLog(lastDisconnect?.error?.message || `Disconnected (code ${code})`);
       const bannedOrLoggedOut = isBanOrLogoutError(code, reasonMsg);
@@ -484,8 +564,11 @@ export async function pairExistingSender(senderId, rawPhone) {
     throw err;
   }
 
-  const digits = String(rawPhone || '').replace(/\D/g, '');
-  const phone = digits.length === 10 ? `91${digits}` : digits;
+  let digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.startsWith('00') && digits.length >= 12) {
+    digits = digits.slice(2);
+  }
+  const phone = digits;
   if (phone.length < 10 || phone.length > 15) {
     const err = new Error('Enter a valid sender number with country code (e.g. 251911223344).');
     err.status = 400;
@@ -511,11 +594,27 @@ export async function pairExistingSender(senderId, rawPhone) {
   const code = await new Promise((resolve, reject) => {
     let settled = false;
     let requested = false;
+    let qrTimer = null;
+    let fallbackTimer = null;
+
+    const cleanupTimers = () => {
+      clearTimeout(timeout);
+      if (qrTimer) clearTimeout(qrTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      qrTimer = null;
+      fallbackTimer = null;
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      stopRuntimeSocket(senderId);
+      reject(err);
+    };
+
     const timeout = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        reject(new Error('Timed out waiting for WhatsApp pairing handshake. Please retry.'));
-      }
+      fail(new Error('Timed out waiting for WhatsApp pairing handshake. Please retry.'));
     }, 28_000);
 
     const requestCodeFromSocket = async (activeSock) => {
@@ -525,35 +624,26 @@ export async function pairExistingSender(senderId, rawPhone) {
         const rawCode = await activeSock.requestPairingCode(phone);
         if (!settled) {
           settled = true;
-          clearTimeout(timeout);
+          cleanupTimers();
           resolve(rawCode);
         }
       } catch (err) {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
-          reject(err);
-        }
+        fail(err);
       }
     };
 
     createBaileysSocketForSender(senderId, {
       onQrReady: (activeSock) => {
-        setTimeout(() => requestCodeFromSocket(activeSock), 800);
+        if (settled) return;
+        qrTimer = setTimeout(() => void requestCodeFromSocket(activeSock), 800);
       },
     })
       .then((activeSock) => {
-        if (activeSock) {
-          setTimeout(() => requestCodeFromSocket(activeSock), 4500);
+        if (activeSock && !settled) {
+          fallbackTimer = setTimeout(() => void requestCodeFromSocket(activeSock), 4500);
         }
       })
-      .catch((err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
-          reject(err);
-        }
-      });
+      .catch(fail);
   });
 
   const formatted = String(code || '').match(/.{1,4}/g)?.join('-') || String(code || '');
@@ -711,6 +801,13 @@ function getOrderedHealthyCandidates() {
 }
 
 function enqueueBaileysSend(taskFn) {
+  const maxQueue = getMaxQueueDepth();
+  if (queueDepth >= maxQueue) {
+    const err = new Error('WhatsApp send queue is temporarily full. Please retry shortly.');
+    err.status = 503;
+    err.code = 'queue_full';
+    return Promise.reject(err);
+  }
   queueDepth += 1;
   const resultPromise = sendQueueChain.then(async () => {
     const settings = getSettings();

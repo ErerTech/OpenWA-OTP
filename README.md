@@ -111,6 +111,10 @@ Full **JavaScript**, **Node.js**, and **Python** examples are built right into t
 | Variable | Default | Purpose |
 |---|---|---|
 | `WHATSAPP_PROVIDER` | `hybrid` | `baileys`, `meta`, or `hybrid` |
+| `ADMIN_PASSWORD` | *(required)* | Admin password (`>= 12` chars in production); all admin routes fail closed without it |
+| `DISABLE_WEB_UI` | `false` | Set `true` for API-only deployment managed via an external console |
+| `TRUST_PROXY` | `0` | Reverse proxy hops (`1` behind AletCloud/Render; `0` when exposed directly) |
+| `QUEUE_MAX_DEPTH` | `50` | Max queued Baileys sends before returning `503 queue_full` |
 | `SENDER_MAX_PER_HOUR` | `25` | Per-sender hourly send cap |
 | `SENDER_MAX_PER_DAY` | `150` | Per-sender daily send cap |
 | `QUEUE_MIN_DELAY_MS` / `QUEUE_MAX_DELAY_MS` | `1500` / `4000` | Random anti-ban pacing between Baileys sends |

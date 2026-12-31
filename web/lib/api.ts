@@ -13,28 +13,11 @@ export class ApiError extends Error {
   }
 }
 
-const TOKEN_STORAGE_KEY = 'openwa_admin_jwt';
-
-export function getAdminToken(): string {
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
-}
-
-export function setAdminToken(token: string): void {
-  if (token) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-  } else {
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-  }
-}
-
+// Rely strictly on the server-issued HttpOnly session cookie (never store JWT in Web Storage).
 export async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
-  }
-  const token = getAdminToken();
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const res = await fetch(url, {
